@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `RenameOrgs`, field `orgs`: it leaves `contacts/organizations` as `RkyvSpace<u32, String>`, but the schema declares it as `RkyvSpace<u32, Vec<u8>>`
+  --> src/testkit/ui/history_renamed_type_in_schema.rs:17:24
+   |
+17 | #[schema(migrations = [RenameOrgs])]
+   |                        ^^^^^^^^^^ evaluation of `_::_` failed here

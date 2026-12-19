@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `AddTags`, field `tags`: `contacts/tags` is there after it, but the schema doesn't declare it and no later migration removes it
+  --> src/testkit/ui/history_added_gone_unannounced.rs:24:24
+   |
+24 | #[schema(migrations = [AddTags])]
+   |                        ^^^^^^^ evaluation of `_::_` failed here

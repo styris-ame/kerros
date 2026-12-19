@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `$CRATE::archive::WidenCounts`, field `counts`: its old type is `RkyvSpace<u32, u32>`, but migration `$CRATE::contacts::WidenCounts` left `RkyvSpace<u32, u64>`
+  --> src/testkit/ui/history_same_name.rs:32:56
+   |
+32 | #[schema(migrations = [contacts::WidenCounts, archive::WidenCounts])]
+   |                                                        ^^^^^^^^^^^ evaluation of `_::_` failed here

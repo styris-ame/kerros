@@ -1,0 +1,5 @@
+error: `notes` names a space in the migration's group, but it has none. Give the migration `#[migration(group = …)]`, or the field a full name with `#[migration(space = "group/name")]`.
+ --> src/testkit/ui/migration_no_group.rs:7:5
+  |
+7 |     notes: Discard<RkyvSpace<u32, String>>,
+  |     ^^^^^

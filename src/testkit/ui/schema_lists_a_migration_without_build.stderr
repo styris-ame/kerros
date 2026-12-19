@@ -1,0 +1,17 @@
+error[E0277]: `TagContacts` has no `build`
+  --> src/testkit/ui/schema_lists_a_migration_without_build.rs:17:24
+   |
+17 | #[schema(migrations = [TagContacts])]
+   |                        ^^^^^^^^^^^ a listed migration runs, so it needs a `build`
+   |
+help: the trait `Migration` is not implemented for `TagContacts`
+  --> src/testkit/ui/schema_lists_a_migration_without_build.rs:5:1
+   |
+ 5 | pub struct TagContacts {
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   = note: implement `Migration` for it, whose `build` says how each new space is made. `#[derive(Migration)]` only implements it for a migration with nothing to build.
+note: required by a bound in `kerros::__private::runner`
+  --> src/layout/migrate.rs
+   |
+   | pub const fn runner<M: Migration>() -> MigrationRunner {
+   |                        ^^^^^^^^^ required by this bound in `runner`

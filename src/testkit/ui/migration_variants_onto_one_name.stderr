@@ -1,0 +1,5 @@
+error: `blobs` is renamed to `display` too
+ --> src/testkit/ui/migration_variants_onto_one_name.rs:6:61
+  |
+6 |     #[migration(variants("blobs" = "display", "originals" = "display"))]
+  |                                                             ^^^^^^^^^

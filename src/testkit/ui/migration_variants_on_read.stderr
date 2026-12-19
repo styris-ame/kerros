@@ -1,0 +1,5 @@
+error: only a `Rename` takes `variants`, which renames a held blob space's variants
+ --> src/testkit/ui/migration_variants_on_read.rs:6:17
+  |
+6 |     #[migration(variants("blobs" = "display"))]
+  |                 ^^^^^^^^

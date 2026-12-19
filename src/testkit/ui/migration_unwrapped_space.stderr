@@ -1,0 +1,5 @@
+error: a migration's field is its space wrapped in what happens to it: `Read<S>`, `Change<Old, New>`, `Add<S>`, `Remove<S>`, `Discard<S>` or `Rename<S>`
+ --> src/testkit/ui/migration_unwrapped_space.rs:6:12
+  |
+6 |     notes: RkyvSpace<u32, String>,
+  |            ^^^^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,5 @@
+error: a variant name can't be empty or hold a '/' or a '.'
+ --> src/testkit/ui/migration_variant_name_with_a_dot.rs:6:36
+  |
+6 |     #[migration(variants("blobs" = "display.small"))]
+  |                                    ^^^^^^^^^^^^^^^

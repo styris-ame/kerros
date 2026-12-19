@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: `DropNotes` is listed twice, but a migration runs once
+  --> src/testkit/ui/schema_listed_twice.rs:28:57
+   |
+28 | #[schema(migrations = [contacts::DropNotes, DropLabels, DropOldNotes])]
+   |                                                         ^^^^^^^^^^^^ evaluation of `_::_` failed here

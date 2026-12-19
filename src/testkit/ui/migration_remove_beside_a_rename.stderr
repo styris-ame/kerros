@@ -1,0 +1,5 @@
+error: `TidyOrgs` removes `contacts/labels`, but builds nothing that could read its rows. Use `Discard`.
+  --> src/testkit/ui/migration_remove_beside_a_rename.rs:10:5
+   |
+10 |     labels: Remove<RkyvSpace<u32, String>>,
+   |     ^^^^^^

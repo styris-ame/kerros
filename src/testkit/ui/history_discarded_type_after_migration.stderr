@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `DropCounts`, field `counts`: its old type is `RkyvSpace<u32, u32>`, but migration `WidenCounts` left `RkyvSpace<u32, u64>`
+  --> src/testkit/ui/history_discarded_type_after_migration.rs:23:37
+   |
+23 | #[schema(migrations = [WidenCounts, DropCounts])]
+   |                                     ^^^^^^^^^^ evaluation of `_::_` failed here

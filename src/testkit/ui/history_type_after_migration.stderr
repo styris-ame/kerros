@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `ContactNames`, field `contacts`: its old type is `RkyvSpace<u32, u32>`, but migration `AddRememberMe` left `RkyvSpace<u32, u64>`
+  --> src/testkit/ui/history_type_after_migration.rs:35:59
+   |
+35 | #[schema(migrations = [contacts::AddRememberMe, contacts::ContactNames])]
+   |                                                           ^^^^^^^^^^^^ evaluation of `_::_` failed here

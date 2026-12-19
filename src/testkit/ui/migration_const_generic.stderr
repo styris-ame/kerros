@@ -1,0 +1,5 @@
+error: a migration can't be generic, since its declaration is one fixed set of types
+ --> src/testkit/ui/migration_const_generic.rs:5:18
+  |
+5 | struct DropNotes<const N: usize> {
+  |                  ^^^^^^^^^^^^^^

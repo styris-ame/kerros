@@ -1,0 +1,5 @@
+error: a `Rename` needs the space's new name, `#[migration(to = "…")]`, or new names for its variants, `#[migration(variants("old" = "new"))]`
+ --> src/testkit/ui/migration_rename_without_to.rs:6:5
+  |
+6 |     orgs: Rename<RkyvSpace<u32, String>>,
+  |     ^^^^

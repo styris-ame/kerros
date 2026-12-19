@@ -1,0 +1,8 @@
+error[E0308]: mismatched types
+  --> src/testkit/ui/migration_wrong_builder.rs:13:21
+   |
+13 |             counts: old.labels.map(|_, label| Ok(label.len() as u64)),
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Build<'_, u32, u32>`, found `Build<'_, u32, u64>`
+   |
+   = note: expected struct `Build<'_, u32, u32>`
+              found struct `Build<'_, u32, u64>`

@@ -1,0 +1,5 @@
+error: `via` is `From` or `TryFrom`
+ --> src/testkit/ui/migration_via_unknown.rs:6:23
+  |
+6 |     #[migration(via = Into)]
+  |                       ^^^^

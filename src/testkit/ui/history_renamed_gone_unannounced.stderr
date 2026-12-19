@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `RenameOrgs`, field `orgs`: `contacts/organizations` is there after it, but the schema doesn't declare it and no later migration removes it
+  --> src/testkit/ui/history_renamed_gone_unannounced.rs:17:24
+   |
+17 | #[schema(migrations = [RenameOrgs])]
+   |                        ^^^^^^^^^^ evaluation of `_::_` failed here

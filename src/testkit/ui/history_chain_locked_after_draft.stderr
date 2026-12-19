@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: `First` is locked, but it's listed after `DropTags`, which isn't. Unlocked migrations are still being written, so they go at the end.
+  --> src/testkit/ui/history_chain_locked_after_draft.rs:28:34
+   |
+28 | #[schema(migrations = [DropTags, First])]
+   |                                  ^^^^^ evaluation of `_::_` failed here

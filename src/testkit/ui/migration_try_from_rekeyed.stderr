@@ -1,0 +1,13 @@
+error[E0271]: type mismatch resolving `<RkyvSpace<u32, u32> as ReadSpace>::Key == u64`
+ --> src/testkit/ui/migration_try_from_rekeyed.rs:7:41
+  |
+7 |     counts: Change<RkyvSpace<u64, u32>, RkyvSpace<u32, u32>>,
+  |                                         ^^^^^^^^^^^^^^^^^^^ expected `u64`, found `u32`
+  |
+note: required by a bound in `kerros::__private::via_try_from`
+ --> src/build.rs
+  |
+  | pub fn via_try_from<'a, Old, New>(old: &'a Frozen<Old>) -> Build<'a, New::Key, New::Owned>
+...
+  |     New: BuildSpace + ReadSpace<Key = Old::Key>,
+  |                                 ^^^^^^^^^^^^^^ required by this bound in `via_try_from`

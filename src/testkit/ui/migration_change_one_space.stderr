@@ -1,0 +1,17 @@
+error[E0107]: struct takes 2 generic arguments but 1 generic argument was supplied
+ --> src/testkit/ui/migration_change_one_space.rs:6:12
+  |
+6 |     notes: Change<RkyvSpace<u32, String>>,
+  |            ^^^^^^ ---------------------- supplied 1 generic argument
+  |            |
+  |            expected 2 generic arguments
+  |
+note: struct defined here, with 2 generic parameters: `Old`, `New`
+ --> src/migration.rs
+  |
+  | pub struct Change<Old: BuildSpace, New: BuildSpace>(PhantomData<fn() -> (Old, New)>);
+  |            ^^^^^^ ---              ---
+help: add missing generic argument
+  |
+6 |     notes: Change<RkyvSpace<u32, String>, New>,
+  |                                         +++++

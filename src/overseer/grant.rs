@@ -1,9 +1,8 @@
-//! Who's asking, as the app's middleware decides. The types are prefixed for the app's shared
-//! bindings namespace, and re-exported under their short names.
+//! Grants the app's middleware gives Overseer's requests.
 
 use zerompk::ToMessagePack;
 
-/// How much a grant allows, each level including the ones before it.
+/// Access level of a grant, each including the ones before it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ToMessagePack, specta::Type)]
 #[msgpack(map)]
 pub enum OverseerAccess {
@@ -15,24 +14,30 @@ pub enum OverseerAccess {
     Admin,
 }
 
-/// Who a grant belongs to, for the audit trail.
+/// Holder of a grant
 #[derive(Clone, Debug, PartialEq, Eq, ToMessagePack, specta::Type)]
 #[msgpack(map)]
 pub struct OverseerPrincipal {
+    /// Unique id
     pub id: String,
+    /// Display name
     pub label: String,
 }
 
-/// What the app's middleware inserts into a request's extensions to let it through. Every route
-/// answers 401 without one, except ticket downloads.
+/// Request extension that lets a request into Overseer
+///
+/// Every route but ticket downloads answers 401 without one.
 #[derive(Clone, Debug, PartialEq, Eq, ToMessagePack, specta::Type)]
 #[msgpack(map)]
 pub struct OverseerGrant {
+    /// Holder of the grant
     pub principal: OverseerPrincipal,
+    /// Access level of the grant
     pub access: OverseerAccess,
 }
 
 impl OverseerGrant {
+    /// Creates a grant of `access` to the principal `id`, shown as `label`.
     pub fn new(id: impl ToString, label: impl Into<String>, access: OverseerAccess) -> Self {
         Self {
             principal: OverseerPrincipal {

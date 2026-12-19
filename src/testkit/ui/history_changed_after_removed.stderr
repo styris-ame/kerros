@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `TrimLabels`, field `labels`: it changes `contacts/labels`, but migration `SplitTags` removed it before that
+  --> src/testkit/ui/history_changed_after_removed.rs:40:35
+   |
+40 | #[schema(migrations = [SplitTags, TrimLabels])]
+   |                                   ^^^^^^^^^^ evaluation of `_::_` failed here

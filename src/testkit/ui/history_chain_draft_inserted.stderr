@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: `DropTags` is locked, but it's listed after `DropFlags`, which isn't. Unlocked migrations are still being written, so they go at the end.
+  --> src/testkit/ui/history_chain_draft_inserted.rs:31:47
+   |
+31 | #[schema(migrations = [DropLabels, DropFlags, DropTags])]
+   |                                               ^^^^^^^^ evaluation of `_::_` failed here

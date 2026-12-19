@@ -1,0 +1,5 @@
+error: expected `via`, `to`, `space` or `variants`
+ --> src/testkit/ui/migration_unknown_option.rs:6:17
+  |
+6 |     #[migration(rename = "organizations")]
+  |                 ^^^^^^

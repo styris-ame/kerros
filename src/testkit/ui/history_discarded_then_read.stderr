@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `CountNotes`, field `notes`: it reads `contacts/notes`, but migration `DropNotes` discarded it before that
+  --> src/testkit/ui/history_discarded_then_read.rs:31:35
+   |
+31 | #[schema(migrations = [DropNotes, CountNotes])]
+   |                                   ^^^^^^^^^^ evaluation of `_::_` failed here

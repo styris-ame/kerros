@@ -1,0 +1,7 @@
+error[E0080]: evaluation panicked: `RenameOrgs` changed after it was locked (locked 0x1, now 0xFBB0C1358F8788EB6E9F990CC0277045). It's a migration, so it's history: put its declaration back, and fix the mistake with a new migration.
+ --> src/testkit/ui/migration_lock_changed.rs:5:10
+  |
+5 | #[locked(0x1, after = none)]
+  |          ^^^ evaluation of `_` failed here
+  |
+  = note: this error originates in the macro `::kerros::__private::migrateable::__private::const_panic::concat_panic` (in Nightly builds, run with -Z macro-backtrace for more info)

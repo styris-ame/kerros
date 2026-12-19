@@ -1,0 +1,5 @@
+error: a migration's lock also records the migration it comes after, like `#[locked(0x…, after = 0x…)]`, or `after = none` for the first migration ever written. `migrateable lock` writes both.
+ --> src/testkit/ui/migration_lock_without_after.rs:5:10
+  |
+5 | #[locked(0x1)]
+  |          ^^^

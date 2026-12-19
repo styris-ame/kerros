@@ -1,33 +1,26 @@
-use std::collections::HashSet;
+//! Spaces of large blobs, written and read in chunks.
+
 use std::marker::PhantomData;
 use std::mem::DropGuard;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result, anyhow};
-use fjall::{Conflict, OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx, OwnedWriteBatch, Slice};
-use log::{error, info, warn};
-use migrateable::{MigrateDataKind, Migrateable, Type};
+use anyhow::{Result, anyhow, bail};
+use derive_where::derive_where;
+use fjall::{Conflict, OptimisticTxDatabase, OptimisticWriteTx, OwnedWriteBatch, Slice};
+use log::{error, warn};
+use migrateable::HashedTypeDef;
 
-use crate::SchemaMapSpace;
+use crate::database::{Gate, GateEntry, SpaceGroup, StageSpace, Work};
 use crate::key_slice::ToKeySlice;
-use crate::managed_database::{Gate, GateEntry, SpaceGroup, SpaceOptions, Work};
-use crate::schema_map_space::{ValidatedSchema, migrating};
-use crate::{BlobOptions, IterExtensions, KeySource, OverseerKey, Readable};
+use crate::placement::{Dedicated, Placement};
+use crate::space::RawSpace;
+use crate::space_type::{Declared, SpaceKind, SpaceType};
+use crate::{AsReadable, FjallResult, KeySource, NoTx, OverseerKey, Readable};
 
-/// Placeholder schema value for the manifests keyspace. Manifests and chunks are
-/// opaque internal formats that never migrate; this exists only to register the
-/// space with the schema map for type-hash and data-kind conflict detection,
-/// mirroring [`VersionedSearchSpace`](crate::VersionedSearchSpace).
-/// [`HeldBlobSpace`](crate::HeldBlobSpace) uses it the same way for its holder index.
-#[derive(Migrateable)]
-pub(crate) enum LargeBlobValue {
-    V1(Type<Slice>),
-}
-
-const MANIFEST_FORMAT: u8 = 1;
-const MANIFEST_LEN: usize = 29;
+/// A manifest's blob id, total length and chunk size
+const MANIFEST_LEN: usize = 16 + 8 + 4;
 
 static NEXT_SPACE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -36,21 +29,17 @@ pub(crate) fn next_space_id() -> u64 {
     NEXT_SPACE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// How big a blob's chunks are. They're all this size except the last, which can be smaller.
-///
-/// Each write picks the size for its own blob, and the blob's manifest records it. The bounds
-/// only apply to new blobs: reading accepts whatever size a manifest has.
+/// Size of every chunk of a blob but the last, chosen per blob
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChunkSize(u32);
 
 impl ChunkSize {
-    /// 64 KiB, so a big blob isn't split into a huge number of chunks, each with a key to write and delete
+    /// Smallest chunk size, 64 KiB
     pub const MIN: Self = Self(64 * 1024);
-    /// 8 MiB, since a whole chunk is held in memory each time it's written or read
+    /// Largest chunk size, 8 MiB, held in memory per chunk written or read
     pub const MAX: Self = Self(8 * 1024 * 1024);
 
-    /// None outside [`MIN`](Self::MIN) and [`MAX`](Self::MAX). Unwrapping it in a `const` makes a bad
-    /// size a compile error.
+    /// Creates a chunk size, or returns `None` outside [`MIN`](Self::MIN) and [`MAX`](Self::MAX).
     #[must_use]
     pub const fn new(bytes: u32) -> Option<Self> {
         if bytes >= Self::MIN.0 && bytes <= Self::MAX.0 {
@@ -60,6 +49,7 @@ impl ChunkSize {
         }
     }
 
+    /// Returns the size in bytes.
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0
@@ -91,25 +81,21 @@ impl BlobManifest {
 
     fn encode(&self) -> [u8; MANIFEST_LEN] {
         let mut buffer = [0u8; MANIFEST_LEN];
-        buffer[0] = MANIFEST_FORMAT;
-        buffer[1..17].copy_from_slice(&self.blob_id);
-        buffer[17..25].copy_from_slice(&self.total_len.to_be_bytes());
-        buffer[25..29].copy_from_slice(&self.chunk_size.to_be_bytes());
+        buffer[..16].copy_from_slice(&self.blob_id);
+        buffer[16..24].copy_from_slice(&self.total_len.to_be_bytes());
+        buffer[24..].copy_from_slice(&self.chunk_size.to_be_bytes());
         buffer
     }
 
     pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
-        if raw.len() != MANIFEST_LEN || raw[0] != MANIFEST_FORMAT {
-            return Err(anyhow!(
-                "Invalid large blob manifest ({} bytes, format {})",
-                raw.len(),
-                raw.first().copied().unwrap_or(0)
-            ));
-        }
+        let invalid = || anyhow!("Invalid large blob manifest of {} bytes", raw.len());
+        let (blob_id, rest) = raw.split_first_chunk::<16>().ok_or_else(invalid)?;
+        let (total_len, chunk_size) = rest.split_first_chunk::<8>().ok_or_else(invalid)?;
+        let chunk_size: [u8; 4] = chunk_size.try_into().map_err(|_| invalid())?;
         Ok(Self {
-            blob_id: raw[1..17].try_into().expect("slice length checked"),
-            total_len: u64::from_be_bytes(raw[17..25].try_into().expect("slice length checked")),
-            chunk_size: u32::from_be_bytes(raw[25..29].try_into().expect("slice length checked")),
+            blob_id: *blob_id,
+            total_len: u64::from_be_bytes(*total_len),
+            chunk_size: u32::from_be_bytes(chunk_size),
         })
     }
 }
@@ -121,13 +107,13 @@ fn chunk_key(blob_id: &[u8; 16], index: u32) -> [u8; 20] {
     key
 }
 
-/// The keyspace handles a staged blob needs for cleanup, shared by the writer,
-/// [`StagedBlob`] and the space itself. One is created per opened space, and
-/// `id` identifies that opening.
+/// The parts a staged blob needs for cleanup, shared by the writer, [`StagedBlob`]
+/// and the space itself. One is created per opened space, and `id` identifies that
+/// opening.
 struct BlobStorage {
     id: u64,
-    chunks: OptimisticTxKeyspace,
-    staging: OptimisticTxKeyspace,
+    chunks: RawSpace,
+    staging: RawSpace,
     database: OptimisticTxDatabase,
     gate: Arc<Gate>,
 }
@@ -138,10 +124,10 @@ impl BlobStorage {
     fn write_staged(&self, blob_id: &[u8; 16], marker: bool, chunk: Option<(u32, &[u8])>) -> Result<()> {
         let mut batch = OwnedWriteBatch::with_capacity(self.database.inner().clone(), 2);
         if marker {
-            batch.insert(self.staging.inner(), *blob_id, []);
+            batch.insert(self.staging.keyspace().inner(), self.staging.stored(blob_id), []);
         }
         if let Some((index, chunk)) = chunk {
-            batch.insert(self.chunks.inner(), chunk_key(blob_id, index), chunk);
+            batch.insert(self.chunks.keyspace().inner(), self.chunks.stored(&chunk_key(blob_id, index)), chunk);
         }
         Ok(batch.commit()?)
     }
@@ -150,7 +136,7 @@ impl BlobStorage {
     /// read and write, but never write it again, since a marker put back after a commit would get
     /// a saved blob swept on the next open.
     fn ensure_marked(&self, blob_id: &[u8; 16]) -> Result<()> {
-        if !self.staging.contains_key(blob_id)? {
+        if !self.staging.contains(&NoTx, blob_id)? {
             return Err(anyhow!("Partial blob's staging marker is missing"));
         }
         Ok(())
@@ -161,94 +147,53 @@ impl BlobStorage {
     fn discard_staged(&self, blob_id: &[u8; 16]) -> Result<usize> {
         let mut batch = OwnedWriteBatch::with_capacity(self.database.inner().clone(), 8);
         let mut removed = 0;
-
-        {
-            let snapshot = self.database.read_tx();
-            for guard in fjall::Readable::prefix(&snapshot, &self.chunks, blob_id) {
-                batch.remove(self.chunks.inner(), guard.key()?);
-                removed += 1;
-            }
+        for guard in self.chunks.scan(&self.database.read_tx(), blob_id) {
+            batch.remove(self.chunks.keyspace().inner(), guard.key()?);
+            removed += 1;
         }
-
-        batch.remove(self.staging.inner(), *blob_id);
+        batch.remove(self.staging.keyspace().inner(), self.staging.stored(blob_id));
         batch.commit()?;
         Ok(removed)
     }
 }
 
-/// Chunked storage for values too large to move through fjall in one piece,
-/// keyed by a migratable `K` like [`VersionedStoreSpace`](crate::VersionedStoreSpace);
-/// versioning applies only to the key, values are opaque bytes.
+/// Space of `K` keys and blobs of any size, stored in chunks
 ///
-/// A blob is split into chunks of the [`ChunkSize`] its write picked, living in
-/// their own kv-separated keyspace, so writes stream through a bounded buffer
-/// (one journal entry and one memtable insert per chunk) and reads stream back
-/// chunk by chunk. Each chunk read is an independent point read: no snapshot is
-/// held across chunks, so a slow reader pins neither sealed memtables nor old
-/// tree versions, and the block cache can evict already-served chunks. That is
-/// safe because a committed blob's chunks are immutable: they are only ever
-/// deleted, never rewritten, and a delete during a read surfaces as an error
-/// from the reader.
-///
-/// Writes are staged out-of-band under a random blob id, tracked by a staging
-/// marker, and become visible atomically when [`commit`](Self::commit) runs in a
-/// caller transaction, which removes the marker. So a marker on disk means the
-/// blob never committed. A blob is staged by a [`LargeBlobWriter`], which keeps
-/// the database open while it lives, or as a [`PartialBlob`] one chunk at a time
-/// over any number of calls, which keeps nothing open. Dropping a writer, or the
-/// last clone of a [`StagedBlob`] whose marker is still there, deletes its chunks
-/// immediately, and [`discard_partial`](Self::discard_partial) does the same for a
-/// partial blob. Markers that survive a crash, a closed database or a dropped
-/// partial blob are swept on the next [`stage_open`](Self::stage_open).
-pub struct LargeBlobSpace<K: Migrateable>
-where
-    K::Current: KeySource<K::Current>,
-{
-    manifests: OptimisticTxKeyspace,
+/// A blob is staged outside any transaction, then made visible by [`commit`](Self::commit) in one. A staged blob that
+/// is never committed is deleted on drop, or on the next open after a crash.
+#[derive_where(Clone)]
+pub struct LargeBlobSpace<K> {
+    manifests: RawSpace,
     storage: Arc<BlobStorage>,
     _marker: PhantomData<fn() -> K>,
 }
 
-impl<K: Migrateable> Clone for LargeBlobSpace<K>
-where
-    K::Current: KeySource<K::Current>,
-{
-    fn clone(&self) -> Self {
-        Self {
-            manifests: self.manifests.clone(),
-            storage: self.storage.clone(),
-            _marker: PhantomData,
-        }
-    }
-}
-
 #[cfg(feature = "overseer")]
-impl<K: Migrateable> crate::overseer::SpaceHandle for LargeBlobSpace<K>
-where
-    K::Current: KeySource<K::Current>,
-{
-    fn primary_keyspace(&self) -> &str {
-        crate::overseer::keyspace_name(&self.manifests)
+impl<K> crate::overseer::SpaceHandle for LargeBlobSpace<K> {
+    fn primary_part(&self) -> &RawSpace {
+        &self.manifests
     }
 }
 
-impl<K: Migrateable + 'static> LargeBlobSpace<K>
-where
-    K::Current: KeySource<K::Current> + OverseerKey,
-{
-    /// Opens the three backing keyspaces (`{name}.manifests`, `{name}.chunks`,
-    /// `{name}.staging`) and validates the manifests' stored schema against the
-    /// current key type, returning the live space with its manifest migration and
-    /// orphan sweep queued to run after every space has validated. Validation
-    /// reads only, so a schema mismatch here leaves the store untouched.
+impl<K: HashedTypeDef> SpaceType for LargeBlobSpace<K> {
+    const KIND: SpaceKind = SpaceKind::LargeBlob;
+    const TYPE_HASHES: &'static [u128] = &[K::TYPE_HASH];
+}
+
+impl<K: KeySource<K> + HashedTypeDef + OverseerKey> StageSpace for LargeBlobSpace<K> {
+    type Options = Dedicated;
+
+    /// Opens the three parts (`{name}.manifests`, `{name}.chunks`, `{name}.staging`), and sweeps the chunks an
+    /// interrupted upload left behind.
     ///
-    /// `options` applies to the chunks keyspace; kv separation is enabled there
-    /// by default since chunks are the large payloads. Manifests and staging
-    /// markers are small and use default options. Every blob shares `options`,
-    /// whatever its chunk size, so its memtable and file sizes should suit the
-    /// largest chunks written to this space.
-    pub fn stage_open(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self> {
-        let space = Self::stage_open_unregistered(group, &name, options)?;
+    /// The chunks get a keyspace of their own, created with `chunks`, which needs
+    /// key-value separation, since chunks are the large payloads. Every blob shares
+    /// it, whatever its chunk size, so its memtable and file sizes should suit the
+    /// largest chunks written to this space. Manifests and staging markers are small
+    /// and shared.
+    fn stage(group: &mut SpaceGroup, name: &str, chunks: Dedicated) -> Result<Self> {
+        let full_name = group.claim(name)?;
+        let space = Self::stage_parts(group, &full_name, chunks, &Declared::of::<Self>())?;
         #[cfg(feature = "overseer")]
         group.register(name, crate::overseer::Registration::blob(&space))?;
         Ok(space)
@@ -256,52 +201,36 @@ where
 }
 
 #[cfg(feature = "overseer")]
-impl<K: Migrateable> LargeBlobSpace<K>
-where
-    K::Current: KeySource<K::Current>,
-{
-    /// The manifests, chunks and staging keyspaces, in that order.
-    pub(crate) fn keyspaces(&self) -> [&OptimisticTxKeyspace; 3] {
+impl<K> LargeBlobSpace<K> {
+    /// The manifests, chunks and staging parts, in that order.
+    pub(crate) fn parts(&self) -> [&RawSpace; 3] {
         [&self.manifests, &self.storage.chunks, &self.storage.staging]
     }
 
-    /// The keyspace holding each blob's manifest, under its version-prefixed key.
-    pub(crate) fn manifests(&self) -> &OptimisticTxKeyspace {
+    /// The part holding each blob's manifest, under its key.
+    pub(crate) fn manifests(&self) -> &RawSpace {
         &self.manifests
     }
 }
 
-impl<K: Migrateable + 'static> LargeBlobSpace<K>
-where
-    K::Current: KeySource<K::Current>,
-{
-    /// [`stage_open`](Self::stage_open) without telling Overseer about it, for a variant of a
-    /// [`HeldBlobSpace`](crate::HeldBlobSpace), which Overseer shows as part of that space.
-    pub(crate) fn stage_open_unregistered(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self> {
-        let (space, manifests_name, validated, schema_map) = Self::open_and_validate(group, name, options)?;
-        let migrator = space.clone();
-        group.defer_migration(move || migrator.run_migration(&manifests_name, &validated, &schema_map));
-        Ok(space)
-    }
-
-    fn open_and_validate(
-        group: &mut SpaceGroup,
-        name: impl AsRef<str>,
-        mut options: SpaceOptions,
-    ) -> Result<(Self, String, ValidatedSchema, SchemaMapSpace)> {
-        if K::CURRENT_DATA_KIND != MigrateDataKind::Key && K::CURRENT_DATA_KIND != MigrateDataKind::Bytes {
-            return Err(anyhow!("Migrateable keys for `LargeBlobSpace` must use the `Type` or `KeyType` data kind"));
+impl<K: KeySource<K>> LargeBlobSpace<K> {
+    /// Stages the parts `{full_name}.manifests`, `.chunks` and `.staging`, each `declared` as the space it's part of,
+    /// without telling Overseer. A [`HeldBlobSpace`](crate::HeldBlobSpace)'s variants are staged this way under its
+    /// own name, and Overseer shows them as part of it.
+    pub(crate) fn stage_parts(group: &mut SpaceGroup, full_name: &str, chunks: Dedicated, declared: &Declared) -> Result<Self>
+    where
+        K: 'static,
+    {
+        if !chunks.has_blob() {
+            bail!(
+                "The chunks of `{full_name}` need key-value separation, or every compaction of their keyspace rewrites \
+                 them. Give their `Dedicated` a `.blob(BlobOptions::default())`."
+            );
         }
 
-        if options.blob.is_none() {
-            options = options.blob(BlobOptions::default());
-        }
-
-        let name = name.as_ref();
-        let manifests_name = group.full_name(format!("{name}.manifests"));
-        let manifests = group.open_keyspace(manifests_name.clone(), SpaceOptions::default())?;
-        let chunks = group.open_keyspace(group.full_name(format!("{name}.chunks")), options)?;
-        let staging = group.open_keyspace(group.full_name(format!("{name}.staging")), SpaceOptions::default())?;
+        let manifests = group.open_space(&format!("{full_name}.manifests"), Placement::Shared, declared)?;
+        let chunks = group.open_space(&format!("{full_name}.chunks"), chunks.into(), declared)?;
+        let staging = group.open_space(&format!("{full_name}.staging"), Placement::Shared, declared)?;
         let space = Self {
             manifests,
             storage: Arc::new(BlobStorage {
@@ -313,76 +242,9 @@ where
             }),
             _marker: PhantomData,
         };
-
-        let validated = group.schema_map().check_space_schema_and_insert_if_empty::<K, LargeBlobValue>(&manifests_name)?;
-        let schema_map = group.schema_map().clone();
-        Ok((space, manifests_name, validated, schema_map))
-    }
-
-    fn run_migration(&self, manifests_name: &str, validated: &ValidatedSchema, schema_map: &SchemaMapSpace) -> Result<()> {
-        self.migrate(manifests_name, validated)?;
-        schema_map.update_space_schema::<K, LargeBlobValue>(manifests_name, validated)?;
-        self.cleanup_orphans(manifests_name)
-    }
-
-    fn migrate(&self, space_name: &str, schema: &ValidatedSchema) -> Result<()> {
-        let database = &self.storage.database;
-
-        let key_version = schema.stored_key_version;
-        if key_version < K::CURRENT_VERSION {
-            let mut logged = false;
-            loop {
-                let mut results = Vec::with_capacity(1024);
-                for kv in database.read_tx().iter_prefixed(database, &self.manifests, [key_version]) {
-                    if !logged {
-                        info!(
-                            "Migrating large blob keys in '{space_name}' from version {} to {}",
-                            key_version,
-                            K::CURRENT_VERSION
-                        );
-                        logged = true;
-                    }
-
-                    results.push(kv?);
-
-                    if results.len() >= 4096 {
-                        break;
-                    }
-                }
-
-                // Migrated manifests are rewritten under the current version prefix, so once
-                // a scan of the old-version prefix comes back empty, this version is done.
-                if results.is_empty() {
-                    break;
-                }
-
-                let mut batch = OwnedWriteBatch::with_capacity(database.inner().clone(), results.len() * 2);
-                let mut new_keys = HashSet::with_capacity(results.len());
-
-                for (key, value) in results {
-                    let migrated = K::migrate(key_version, &key[1..]).with_context(|| migrating(space_name, &key))?;
-                    let mut new_key = Vec::with_capacity(1 + migrated.len());
-                    new_key.push(K::CURRENT_VERSION);
-                    new_key.extend_from_slice(&migrated);
-
-                    // Overwriting another blob's manifest would orphan its chunks for good.
-                    if !new_keys.insert(new_key.clone()) || self.manifests.contains_key(&new_key)? {
-                        return Err(anyhow!(
-                            "Migrating large blob keys in '{space_name}' from version {} maps two blobs onto the same key",
-                            key_version
-                        ));
-                    }
-
-                    batch.remove(self.manifests.inner(), key);
-                    batch.insert(self.manifests.inner(), new_key, value);
-                }
-
-                batch.commit()?;
-                crate::wait_for_write_buffer(database.inner());
-            }
-        }
-
-        Ok(())
+        let (sweeper, full_name) = (space.clone(), full_name.to_owned());
+        group.when_open(move || sweeper.cleanup_orphans(&full_name));
+        Ok(space)
     }
 
     /// Deletes chunk runs whose staging marker outlived its writer or partial blob:
@@ -391,15 +253,15 @@ where
     /// marker found here is garbage. Partial blobs from earlier openings can't be
     /// used with this one, so none of them can add to a run swept here.
     fn cleanup_orphans(&self, space_name: &str) -> Result<()> {
-        let orphans: Vec<[u8; 16]> = {
-            let snapshot = self.storage.database.read_tx();
-            fjall::Readable::iter(&snapshot, &self.storage.staging)
-                .map(|guard| {
-                    let key = guard.key()?;
-                    key.as_ref().try_into().map_err(|_| anyhow!("Invalid staging marker key of {} bytes", key.len()))
-                })
-                .collect::<Result<_>>()?
-        };
+        let staging = &self.storage.staging;
+        let orphans: Vec<[u8; 16]> = staging
+            .scan(&self.storage.database.read_tx(), &[])
+            .map(|guard| {
+                let key = guard.key()?;
+                let marker = staging.body(&key);
+                marker.try_into().map_err(|_| anyhow!("Invalid staging marker key of {} bytes", marker.len()))
+            })
+            .collect::<Result<_>>()?;
 
         for blob_id in orphans {
             let removed = self.storage.discard_staged(&blob_id)?;
@@ -409,29 +271,23 @@ where
         Ok(())
     }
 
-    fn manifest_key(&self, key: impl ToKeySlice<K::Current>) -> Vec<u8> {
-        let encoded = key.to_slice();
-        let mut buffer = Vec::with_capacity(1 + encoded.len());
-        buffer.push(K::CURRENT_VERSION);
-        buffer.extend_from_slice(&encoded);
-        buffer
-    }
-
-    /// The manifest stored under `manifest_key`, which includes the version prefix.
+    /// The manifest stored under `manifest_key`, a key's encoding.
     fn read_manifest(&self, tx: &impl Readable, manifest_key: &[u8]) -> Result<Option<BlobManifest>> {
-        match tx.get(&self.manifests, manifest_key)? {
+        match self.manifests.get(tx, manifest_key)? {
             Some(raw) => Ok(Some(BlobManifest::decode(&raw)?)),
             None => Ok(None),
         }
     }
 
-    fn get_manifest(&self, tx: &impl Readable, key: impl ToKeySlice<K::Current>) -> Result<Option<BlobManifest>> {
-        self.read_manifest(tx, &self.manifest_key(key))
+    fn get_manifest(&self, tx: &impl Readable, key: impl ToKeySlice<K>) -> Result<Option<BlobManifest>> {
+        self.read_manifest(tx, &key.to_slice())
     }
 
-    /// Starts staging a new blob in chunks of `chunk_size`. Chunks are written
-    /// (and become durable with the journal) as they are fed in, but stay
-    /// invisible until [`commit`](Self::commit). Fails once the database is closed.
+    /// Starts staging a blob in chunks of `chunk_size`.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if the database is closed.
     pub fn writer(&self, chunk_size: ChunkSize) -> Result<LargeBlobWriter> {
         Ok(LargeBlobWriter {
             run: StagedRun::enter(&self.storage, uuid::Uuid::now_v7().into_bytes())?,
@@ -443,17 +299,22 @@ where
         })
     }
 
-    /// Convenience for payloads already in memory (small blobs): stages `bytes`
-    /// through a writer in one call.
+    /// Stages `bytes` as a blob in chunks of `chunk_size`.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, or if the database is closed.
     pub fn stage(&self, bytes: &[u8], chunk_size: ChunkSize) -> Result<StagedBlob> {
         let mut writer = self.writer(chunk_size)?;
         writer.write(bytes)?;
         writer.finalize()
     }
 
-    /// Starts staging a blob in chunks of `chunk_size`, one chunk per call, by
-    /// writing its staging marker. That's the only time anything writes a partial
-    /// blob's marker.
+    /// Starts staging a blob in chunks of `chunk_size`, one chunk per call over any number of calls.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, or if the database is closed.
     pub fn start_partial(&self, chunk_size: ChunkSize) -> Result<PartialBlob> {
         let blob_id = uuid::Uuid::now_v7().into_bytes();
         self.storage.gate.write(|| self.storage.write_staged(&blob_id, true, None))??;
@@ -472,11 +333,15 @@ where
         partial.space_id == self.storage.id
     }
 
-    /// Adds the next chunk, which has to be full unless it's the last. False if
-    /// the blob isn't from this opening of this space. Its position doesn't change
-    /// unless this succeeds, so trying again can't add a chunk twice. Errors on an
-    /// empty or oversized chunk, one after a short chunk, a missing staging marker,
-    /// and once the database is closed.
+    /// Appends `chunk`, which must be full unless it is the last, returning `false` if `partial` belongs to another
+    /// space or open.
+    ///
+    /// A failed append may be retried without adding the chunk twice.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, if `chunk` is empty, oversized or follows a short chunk, if the blob is
+    /// full or was discarded, or if the database is closed.
     pub fn append_partial(&self, partial: &mut PartialBlob, chunk: &[u8]) -> Result<bool> {
         if !self.owns(partial) {
             return Ok(false);
@@ -508,8 +373,12 @@ where
         Ok(true)
     }
 
-    /// Everything added so far, read into one buffer, for small blobs only. None if
-    /// the blob isn't from this opening of this space.
+    /// Reads every chunk appended so far into one buffer, returning `None` if `partial` belongs to another space or
+    /// open.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, if the blob was discarded, or if the database is closed.
     pub fn read_partial(&self, partial: &PartialBlob) -> Result<Option<Vec<u8>>> {
         if !self.owns(partial) {
             return Ok(None);
@@ -525,13 +394,15 @@ where
             },
             next_index: 0,
         };
-        reader.read_all().map(Some)
+        reader.read_all(&NoTx).map(Some)
     }
 
-    /// Hands the blob over, ready to [`commit`](Self::commit) like any other
-    /// [`StagedBlob`]. None if it isn't from this opening of this space. If an
-    /// add failed and wasn't retried, its chunk is deleted first. Any error from
-    /// here on discards the blob.
+    /// Finishes `partial` into a [`StagedBlob`], returning `None` if it belongs to another space or open.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, if the blob was discarded, or if the database is closed. The blob is
+    /// then discarded.
     pub fn finish_partial(&self, partial: PartialBlob) -> Result<Option<StagedBlob>> {
         if !self.owns(&partial) {
             return Ok(None);
@@ -543,7 +414,8 @@ where
             storage.ensure_marked(&partial.blob_id)?;
             if partial.unsettled {
                 let mut batch = OwnedWriteBatch::with_capacity(storage.database.inner().clone(), 1);
-                batch.remove(storage.chunks.inner(), chunk_key(&partial.blob_id, partial.chunk_count));
+                let chunk = storage.chunks.stored(&chunk_key(&partial.blob_id, partial.chunk_count));
+                batch.remove(storage.chunks.keyspace().inner(), chunk);
                 batch.commit()?;
             }
             Ok(())
@@ -552,9 +424,11 @@ where
         Ok(Some(StagedBlob::new(run, partial.total_len, partial.chunk_size, partial.chunk_count)))
     }
 
-    /// Deletes the blob's chunks and staging marker. Does nothing if it isn't from
-    /// this opening of this space, since the next open has swept it or will. Errors,
-    /// deleting nothing, if the marker is missing.
+    /// Deletes `partial`'s chunks, unless it belongs to another space or open.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, if the blob was already discarded, or if the database is closed.
     pub fn discard_partial(&self, partial: PartialBlob) -> Result<()> {
         if !self.owns(&partial) {
             return Ok(());
@@ -567,18 +441,16 @@ where
         })?
     }
 
-    /// Publishes a staged blob under `key` inside the caller's transaction,
-    /// together with whatever other writes make the blob reachable. Returns
-    /// `false` without writing if `key` already holds a blob, so a
-    /// content-addressed caller can just drop the duplicate `staged`.
+    /// Commits `staged` under `key` in `tx`, returning `false` and writing nothing if `key` already holds a blob.
     ///
-    /// On success, `tx` keeps a clone of `staged`, so its chunks stay until the
-    /// transaction has committed or been dropped. Safe to re-run on optimistic
-    /// retry, since each attempt's transaction keeps its own clone and only a
-    /// landed attempt removes the staging marker. Errors if the blob was already
-    /// committed or discarded, came from another space or database instance, or
-    /// the database is closed.
-    pub fn commit(&self, tx: &mut impl BlobTx, key: impl ToKeySlice<K::Current>, staged: &StagedBlob) -> Result<bool> {
+    /// `staged` must be staged before `tx` begins. `tx` keeps it alive until it commits or drops, and a conflicting
+    /// commit can be retried in a new transaction.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, if `staged` was committed, discarded, staged after `tx` began or by
+    /// another space, if `key` can't be stored, or if the database is closed.
+    pub fn commit(&self, tx: &mut impl BlobTx, key: impl ToKeySlice<K>, staged: &StagedBlob) -> Result<bool> {
         let run = &staged.0.run;
         // A blob staged in one space (or one database instance, e.g. before a
         // backup restore swapped it out) must not produce a manifest in another:
@@ -590,12 +462,19 @@ where
 
         // Reading the marker inside the transaction also puts it in the conflict
         // set, so two transactions committing the same blob can't both land.
-        if !tx.contains_key(&self.storage.staging, run.blob_id)? {
+        if !self.storage.staging.contains(&**tx, &run.blob_id)? {
+            // Staging writes outside every transaction, so one begun before the blob was staged can't see it
+            if self.storage.staging.contains(&NoTx, &run.blob_id)? {
+                return Err(anyhow!(
+                    "The blob was staged after this transaction began, so the transaction can't see it. Stage blobs \
+                     before beginning the transaction that commits them."
+                ));
+            }
             return Err(anyhow!("Staged blob was already committed or discarded"));
         }
 
-        let manifest_key = self.manifest_key(key);
-        if tx.contains_key(&self.manifests, &manifest_key)? {
+        let manifest_key = key.to_slice();
+        if self.manifests.contains(&**tx, &manifest_key)? {
             return Ok(false);
         }
 
@@ -604,8 +483,8 @@ where
             total_len: staged.0.total_len,
             chunk_size: staged.0.chunk_size.get(),
         };
-        tx.insert(&self.manifests, manifest_key, manifest.encode());
-        tx.remove(&self.storage.staging, run.blob_id);
+        self.manifests.insert(tx, &manifest_key, manifest.encode())?;
+        self.storage.staging.remove(tx, &run.blob_id);
         tx.keep_staged(staged.clone());
         Ok(true)
     }
@@ -615,44 +494,57 @@ where
         self.storage.id == staged.0.run.storage.id
     }
 
-    /// Removes the blob under `key` inside the caller's transaction: the manifest
-    /// plus a tombstone per chunk (a handful of bytes each, so even a multi-GB
-    /// blob stays a small transaction).
-    pub fn remove(&self, tx: &mut OptimisticWriteTx, key: impl ToKeySlice<K::Current>) -> Result<bool> {
-        self.remove_at(tx, &self.manifest_key(key))
+    /// Removes the blob under `key`, returning `true` if it existed.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, or if the manifest doesn't decode.
+    pub fn remove(&self, tx: &mut OptimisticWriteTx, key: impl ToKeySlice<K>) -> Result<bool> {
+        self.remove_at(tx, &key.to_slice())
     }
 
-    /// [`remove`](Self::remove) for a key as stored, version prefix included.
+    /// [`remove`](Self::remove) for a key's encoding.
     pub(crate) fn remove_at(&self, tx: &mut OptimisticWriteTx, manifest_key: &[u8]) -> Result<bool> {
-        let Some(raw) = tx.get(&self.manifests, manifest_key)? else {
+        let Some(raw) = self.manifests.get(&*tx, manifest_key)? else {
             return Ok(false);
         };
         let manifest = BlobManifest::decode(&raw)?;
 
         for index in 0..manifest.chunk_count() {
-            tx.remove(&self.storage.chunks, chunk_key(&manifest.blob_id, index));
+            self.storage.chunks.remove(tx, &chunk_key(&manifest.blob_id, index));
         }
-        tx.remove(&self.manifests, manifest_key);
+        self.manifests.remove(tx, manifest_key);
         Ok(true)
     }
 
-    pub fn contains_key(&self, tx: &impl Readable, key: impl ToKeySlice<K::Current>) -> Result<bool> {
-        Ok(tx.contains_key(&self.manifests, self.manifest_key(key))?)
+    /// Returns `true` if the space contains a blob under `key`.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs.
+    pub fn contains_key(&self, tx: &impl Readable, key: impl ToKeySlice<K>) -> Result<bool> {
+        Ok(self.manifests.contains(tx, &key.to_slice())?)
     }
 
-    /// Total byte length of the blob under `key`, from its manifest alone.
-    pub fn size_of(&self, tx: &impl Readable, key: impl ToKeySlice<K::Current>) -> Result<Option<u64>> {
+    /// Returns the size in bytes of the blob under `key`, if it exists.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, or if the manifest doesn't decode.
+    pub fn size_of(&self, tx: &impl Readable, key: impl ToKeySlice<K>) -> Result<Option<u64>> {
         Ok(self.get_manifest(tx, key)?.map(|m| m.total_len))
     }
 
-    /// Opens a streaming reader over the blob under `key`. The manifest is read
-    /// through `tx`, but the reader itself holds no transaction or snapshot; see
-    /// the type-level docs for why that is sound.
-    pub fn reader(&self, tx: &impl Readable, key: impl ToKeySlice<K::Current>) -> Result<Option<LargeBlobReader>> {
-        self.reader_at(tx, &self.manifest_key(key))
+    /// Opens a reader over the blob under `key`, if it exists.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, or if the manifest doesn't decode.
+    pub fn reader(&self, tx: &impl Readable, key: impl ToKeySlice<K>) -> Result<Option<LargeBlobReader>> {
+        self.reader_at(tx, &key.to_slice())
     }
 
-    /// [`reader`](Self::reader) for a key as stored, version prefix included.
+    /// [`reader`](Self::reader) for a key's encoding.
     pub(crate) fn reader_at(&self, tx: &impl Readable, manifest_key: &[u8]) -> Result<Option<LargeBlobReader>> {
         Ok(self.read_manifest(tx, manifest_key)?.map(|manifest| LargeBlobReader {
             chunks: self.storage.chunks.clone(),
@@ -661,36 +553,31 @@ where
         }))
     }
 
-    /// Reads a whole blob into one buffer. Only for blobs known to be small;
-    /// large blobs should stream through [`reader`](Self::reader).
-    pub fn read_all(&self, tx: &impl Readable, key: impl ToKeySlice<K::Current>) -> Result<Option<Vec<u8>>> {
-        self.reader(tx, key)?.map(LargeBlobReader::read_all).transpose()
-    }
-
-    /// Number of committed blobs (manifest count estimate).
-    pub fn approximate_len(&self) -> usize {
-        self.manifests.inner().approximate_len()
-    }
-
-    pub fn disk_space(&self) -> u64 {
-        self.manifests.inner().disk_space() + self.storage.chunks.inner().disk_space() + self.storage.staging.inner().disk_space()
+    /// Reads the blob under `key` into one buffer through `tx`, if it exists.
+    ///
+    /// Holds the whole blob in memory. Large blobs should stream through [`reader`](Self::reader).
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, if the manifest doesn't decode, or if a chunk is missing or the wrong
+    /// size.
+    pub fn read_all(&self, tx: &impl Readable, key: impl ToKeySlice<K>) -> Result<Option<Vec<u8>>> {
+        self.reader(tx, key)?.map(|reader| reader.read_all(tx)).transpose()
     }
 }
 
-/// A transaction that can keep staged blobs alive until it's dropped, which
-/// [`LargeBlobSpace::commit`] needs: a staged blob's chunks are only cleaned up
-/// once no transaction that could still commit it exists.
+/// Write transaction that keeps the blobs it commits staged until it commits or drops
 ///
-/// Implementors must keep every blob passed to [`keep_staged`](Self::keep_staged)
-/// until the inner transaction has committed or been dropped. A `commit(self)`
-/// that consumes the wrapper does this naturally, as [`BlobWriteTx`] does.
+/// Implementors must keep every blob passed to [`keep_staged`](Self::keep_staged) until the inner transaction has
+/// committed or been dropped.
 pub trait BlobTx: DerefMut<Target = OptimisticWriteTx> {
+    /// Keeps `blob` staged until the transaction commits or drops.
     fn keep_staged(&mut self, blob: StagedBlob);
 }
 
-/// [`BlobTx`] for plain callers: a write transaction plus the staged blobs it keeps.
-/// Don't swap the transaction out through `DerefMut`, since the kept blobs would
-/// stop covering it.
+/// Write transaction with the staged blobs it keeps
+///
+/// The transaction must not be swapped out through `DerefMut`.
 #[must_use]
 pub struct BlobWriteTx {
     tx: OptimisticWriteTx,
@@ -698,6 +585,7 @@ pub struct BlobWriteTx {
 }
 
 impl BlobWriteTx {
+    /// Wraps `tx`.
     pub fn new(tx: OptimisticWriteTx) -> Self {
         Self {
             tx,
@@ -706,7 +594,11 @@ impl BlobWriteTx {
     }
 
     /// Commits the transaction, then releases the staged blobs it kept.
-    pub fn commit(self) -> fjall::Result<Result<(), Conflict>> {
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs.
+    pub fn commit(self) -> FjallResult<Result<(), Conflict>> {
         let Self {
             tx,
             staged,
@@ -714,6 +606,14 @@ impl BlobWriteTx {
         let result = tx.commit();
         drop(staged);
         result
+    }
+}
+
+impl AsReadable for BlobWriteTx {
+    type Inner = OptimisticWriteTx;
+
+    fn readable(&self) -> &OptimisticWriteTx {
+        &self.tx
     }
 }
 
@@ -766,7 +666,7 @@ impl StagedRun {
     fn discard_uncommitted(&self) {
         let storage = &self.storage;
         let discarded = storage.gate.write(|| -> Result<()> {
-            if storage.staging.contains_key(self.blob_id)? {
+            if storage.staging.contains(&NoTx, &self.blob_id)? {
                 storage.discard_staged(&self.blob_id)?;
             }
             Ok(())
@@ -777,15 +677,9 @@ impl StagedRun {
     }
 }
 
-/// Streams a blob into staged chunks. Feed bytes with [`write`](Self::write) in
-/// any increments; every full chunk is committed in its own small write batch,
-/// so memory stays bounded by one chunk regardless of blob size. Call
-/// [`finalize`](Self::finalize) to flush the tail and obtain the [`StagedBlob`]
-/// to commit; dropping the writer instead deletes everything staged so far
-/// (a cancelled upload cleans up immediately).
+/// Writer of a blob into staged chunks, holding at most one chunk in memory
 ///
-/// Any error poisons the writer: later calls fail, and only dropping it is left,
-/// which discards what it wrote.
+/// Dropping the writer before [`finalize`](Self::finalize) deletes what it wrote. After an error every call fails.
 pub struct LargeBlobWriter {
     run: RunGuard,
     buffer: Vec<u8>,
@@ -803,6 +697,11 @@ impl LargeBlobWriter {
         self.run.storage.gate.ensure_open()
     }
 
+    /// Writes `bytes`, staging every full chunk.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, after an earlier error, or if the database is closed.
     pub fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
         self.ensure_usable()?;
         // Only cleared once everything below succeeded.
@@ -850,14 +749,16 @@ impl LargeBlobWriter {
         Ok(())
     }
 
+    /// Returns the number of bytes written.
     pub fn total_len(&self) -> u64 {
         self.total_len
     }
 
-    /// Flushes the final partial chunk and hands the staged blob over for
-    /// [`LargeBlobSpace::commit`]. Cleanup responsibility moves to the returned
-    /// [`StagedBlob`]. A blob with no chunks still gets its staging marker, so it
-    /// can be committed like any other.
+    /// Stages the last chunk and returns the [`StagedBlob`].
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, after an earlier error, or if the database is closed.
     pub fn finalize(mut self) -> Result<StagedBlob> {
         self.ensure_usable()?;
         if !self.buffer.is_empty() {
@@ -871,16 +772,10 @@ impl LargeBlobWriter {
     }
 }
 
-/// A blob being staged one chunk at a time, for as long as that takes. It's
-/// plain data that keeps nothing open, so it can't hold up closing the
-/// database. It isn't `Clone`, so its chunks can't be added, finished and
-/// discarded at the same time. It only works with the opening of the space
-/// that started it, so after the database is reopened or swapped, it can't be
-/// continued.
+/// Blob staged one chunk per call, holding no handle to the database
 ///
-/// Dropping it doesn't delete its chunks, since it has no handle to do it with.
-/// Discard it with [`LargeBlobSpace::discard_partial`], or leave them for the
-/// next open to sweep.
+/// Works only with the space and open that started it. Dropping it keeps its chunks until
+/// [`LargeBlobSpace::discard_partial`] or the next open deletes them.
 #[must_use]
 pub struct PartialBlob {
     /// The one opening of the one space it belongs to
@@ -894,17 +789,16 @@ pub struct PartialBlob {
 }
 
 impl PartialBlob {
-    /// The length of everything added so far
+    /// Returns the number of bytes appended.
     #[must_use]
     pub fn total_len(&self) -> u64 {
         self.total_len
     }
 }
 
-/// A fully staged blob awaiting [`LargeBlobSpace::commit`]. Clones are cheap and
-/// share one upload. When the last clone drops, the chunks are deleted unless a
-/// transaction committed them, so a duplicate (commit returned `false`), a failed
-/// transaction or an abandoned upload cleans up by simply going out of scope.
+/// Blob staged for [`LargeBlobSpace::commit`]
+///
+/// Clones share the blob. Its chunks are deleted with the last clone unless a transaction committed it.
 #[must_use]
 #[derive(Clone)]
 pub struct StagedBlob(Arc<StagedInner>);
@@ -927,10 +821,12 @@ impl StagedBlob {
         }))
     }
 
+    /// Returns the size of the blob in bytes.
     pub fn total_len(&self) -> u64 {
         self.0.total_len
     }
 
+    /// Returns the number of chunks.
     pub fn chunk_count(&self) -> u32 {
         self.0.chunk_count
     }
@@ -942,32 +838,32 @@ impl Drop for StagedInner {
     }
 }
 
-/// Streams a committed blob back out, one chunk per call. Holds no snapshot:
-/// every chunk is an independent point read, so long-running reads (a slow
-/// client downloading gigabytes) pin no memtables, no tree versions, and let the
-/// cache evict chunks as soon as they have been served.
+/// Reader of a committed blob, one chunk per call, holding no snapshot
 ///
-/// If the blob is removed while a read is in flight, the next chunk read fails
-/// with an error rather than returning torn data.
+/// A chunk read after the blob is removed fails.
 pub struct LargeBlobReader {
-    chunks: OptimisticTxKeyspace,
+    chunks: RawSpace,
     manifest: BlobManifest,
     next_index: u32,
 }
 
 impl LargeBlobReader {
+    /// Returns the size of the blob in bytes.
     pub fn total_len(&self) -> u64 {
         self.manifest.total_len
     }
 
+    /// Returns the number of chunks.
     pub fn chunk_count(&self) -> u32 {
         self.manifest.chunk_count()
     }
 
+    /// Returns the blob's id, which changes whenever the blob does.
     pub fn blob_id(&self) -> [u8; 16] {
         self.manifest.blob_id
     }
 
+    /// Moves to the chunk holding `offset`, returning the offset within that chunk.
     pub fn seek(&mut self, offset: u64) -> usize {
         if offset >= self.manifest.total_len {
             self.next_index = self.manifest.chunk_count();
@@ -981,13 +877,24 @@ impl LargeBlobReader {
         }
     }
 
+    /// Reads the next chunk, or returns `None` at the end.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs, or if the chunk is missing or the wrong size.
     pub fn next_chunk(&mut self) -> Result<Option<Slice>> {
         if self.next_index >= self.manifest.chunk_count() {
             return Ok(None);
         }
 
-        let index = self.next_index;
-        let Some(chunk) = self.chunks.get(chunk_key(&self.manifest.blob_id, index))? else {
+        let chunk = self.chunk(&NoTx, self.next_index)?;
+        self.next_index += 1;
+        Ok(Some(chunk))
+    }
+
+    /// The chunk `index`, read through `tx`
+    fn chunk(&self, tx: &impl Readable, index: u32) -> Result<Slice> {
+        let Some(chunk) = self.chunks.get(tx, &chunk_key(&self.manifest.blob_id, index))? else {
             return Err(anyhow!("Large blob chunk {index} disappeared mid-read (blob removed concurrently?)"));
         };
 
@@ -998,17 +905,17 @@ impl LargeBlobReader {
         if chunk.len() as u64 != expected {
             return Err(anyhow!("Large blob chunk {index} is {} bytes, expected {expected}", chunk.len()));
         }
-
-        self.next_index += 1;
-        Ok(Some(chunk))
+        Ok(chunk)
     }
 
-    /// Every remaining chunk joined into one buffer, for blobs known to be small
-    fn read_all(self) -> Result<Vec<u8>> {
+    /// Every remaining chunk read through `tx` and joined into one buffer, for blobs known to be small. Read through
+    /// the transaction or snapshot the manifest came from, a blob it holds always reads whole, however long ago it was
+    /// taken.
+    fn read_all(self, tx: &impl Readable) -> Result<Vec<u8>> {
         #[expect(clippy::cast_possible_truncation, reason = "caller asserts the blob fits in memory")]
         let mut bytes = Vec::with_capacity(self.total_len() as usize);
-        for chunk in self {
-            bytes.extend_from_slice(&chunk?);
+        for index in self.next_index..self.manifest.chunk_count() {
+            bytes.extend_from_slice(&self.chunk(tx, index)?);
         }
         Ok(bytes)
     }
@@ -1025,50 +932,56 @@ impl Iterator for LargeBlobReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ManagedDatabaseConfig, NoTx, open_managed_database};
+    use crate::database::open_test;
+    use crate::{BlobOptions, Database, DatabaseConfig, NoTx};
 
-    #[derive(Migrateable)]
-    enum TestBlobKey {
-        V1(Type<[u8; 16]>),
-    }
+    type TestSpace = LargeBlobSpace<[u8; 16]>;
 
     const CHUNK: ChunkSize = ChunkSize(8);
 
-    fn open_space(path: &std::path::Path) -> Result<crate::ManagedDatabase<LargeBlobSpace<TestBlobKey>>> {
-        open_managed_database(ManagedDatabaseConfig::new(path), |init| {
-            let mut group = init.group("test");
-            LargeBlobSpace::stage_open(&mut group, "blobs", SpaceOptions::default())
-        })
+    fn chunks() -> Dedicated {
+        Dedicated::new(2 * 1024 * 1024).blob(BlobOptions::default())
+    }
+
+    fn open_space(path: &std::path::Path) -> Result<Database<TestSpace>> {
+        open_test(DatabaseConfig::new(path), |group| <TestSpace as StageSpace>::stage(group, "blobs", chunks()))
+    }
+
+    #[test]
+    fn chunks_without_kv_separation_are_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let opened = open_test(DatabaseConfig::new(dir.path()), |group| {
+            <TestSpace as StageSpace>::stage(group, "blobs", Dedicated::new(1024 * 1024))
+        });
+        let error = opened.err().expect("staging fails").to_string();
+        assert!(error.starts_with("The chunks of `test/blobs` need key-value separation"), "{error}");
+        Ok(())
     }
 
     fn payload(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
     }
 
-    fn commit_staged(
-        db: &crate::ManagedDatabase<LargeBlobSpace<TestBlobKey>>,
-        key: [u8; 16],
-        staged: &StagedBlob,
-    ) -> Result<bool> {
+    fn commit_staged(db: &Database<TestSpace>, key: [u8; 16], staged: &StagedBlob) -> Result<bool> {
         let mut tx = BlobWriteTx::new(db.write_tx()?);
-        let inserted = db.state().commit(&mut tx, key, staged)?;
+        let inserted = db.commit(&mut tx, key, staged)?;
         tx.commit()??;
         Ok(inserted)
     }
 
-    fn chunk_entry_count(db: &crate::ManagedDatabase<LargeBlobSpace<TestBlobKey>>) -> usize {
-        fjall::Readable::iter(&db.read_tx(), &db.state().storage.chunks).count()
+    fn chunk_entry_count(db: &Database<TestSpace>) -> usize {
+        db.storage.chunks.scan(&db.read_tx(), &[]).count()
     }
 
-    fn staging_entry_count(db: &crate::ManagedDatabase<LargeBlobSpace<TestBlobKey>>) -> usize {
-        fjall::Readable::iter(&db.read_tx(), &db.state().storage.staging).count()
+    fn staging_entry_count(db: &Database<TestSpace>) -> usize {
+        db.storage.staging.scan(&db.read_tx(), &[]).count()
     }
 
     #[test]
     fn large_blob_round_trip() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = open_space(dir.path())?;
-        let space = db.state();
+        let space = &*db;
 
         // 3 full chunks + a 4-byte tail
         let data = payload(28);
@@ -1099,7 +1012,7 @@ mod tests {
     fn large_blob_empty() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = open_space(dir.path())?;
-        let space = db.state();
+        let space = &*db;
 
         let staged = space.stage(&[], CHUNK)?;
         assert_eq!(0, staged.chunk_count());
@@ -1115,7 +1028,7 @@ mod tests {
     fn large_blob_duplicate_commit_discards_staged() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = open_space(dir.path())?;
-        let space = db.state();
+        let space = &*db;
 
         let staged = space.stage(&payload(20), CHUNK)?;
         assert!(commit_staged(&db, [3; 16], &staged)?);
@@ -1137,7 +1050,7 @@ mod tests {
     fn large_blob_writer_drop_discards() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = open_space(dir.path())?;
-        let space = db.state();
+        let space = &*db;
 
         let mut writer = space.writer(CHUNK)?;
         writer.write(&payload(20))?;
@@ -1152,7 +1065,7 @@ mod tests {
     fn large_blob_remove_deletes_chunks() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = open_space(dir.path())?;
-        let space = db.state();
+        let space = &*db;
 
         let staged = space.stage(&payload(24), CHUNK)?;
         assert!(commit_staged(&db, [4; 16], &staged)?);
@@ -1172,7 +1085,7 @@ mod tests {
     fn large_blob_failed_commit_reclaimed_live_upload_kept() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = open_space(dir.path())?;
-        let space = db.state();
+        let space = &*db;
 
         // An upload still in flight must not be touched.
         let mut writer = space.writer(CHUNK)?;
@@ -1200,14 +1113,13 @@ mod tests {
     #[test]
     fn large_blob_commit_rejects_foreign_staged() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let db = open_managed_database(ManagedDatabaseConfig::new(dir.path()), |init| {
-            let mut group = init.group("test");
+        let db = open_test(DatabaseConfig::new(dir.path()), |group| {
             Ok((
-                LargeBlobSpace::<TestBlobKey>::stage_open(&mut group, "a", SpaceOptions::default())?,
-                LargeBlobSpace::<TestBlobKey>::stage_open(&mut group, "b", SpaceOptions::default())?,
+                <TestSpace as StageSpace>::stage(group, "a", chunks())?,
+                <TestSpace as StageSpace>::stage(group, "b", chunks())?,
             ))
         })?;
-        let (space_a, space_b) = db.state();
+        let (space_a, space_b) = &*db;
 
         let staged = space_a.stage(&payload(20), CHUNK)?;
         let mut tx = BlobWriteTx::new(db.write_tx()?);
@@ -1222,7 +1134,7 @@ mod tests {
 
         {
             let db = open_space(dir.path())?;
-            let space = db.state();
+            let space = &*db;
 
             let staged = space.stage(&payload(30), CHUNK)?;
             assert!(commit_staged(&db, [5; 16], &staged)?);
@@ -1232,10 +1144,11 @@ mod tests {
             // (Written raw rather than through a leaked writer, which would keep the
             // database handle alive and hold the file lock across the reopen.)
             let blob_id = [9u8; 16];
-            let mut batch = OwnedWriteBatch::with_capacity(db.inner().clone(), 4);
-            batch.insert(space.storage.staging.inner(), blob_id, [0u8; 0]);
-            batch.insert(space.storage.chunks.inner(), chunk_key(&blob_id, 0), payload(8));
-            batch.insert(space.storage.chunks.inner(), chunk_key(&blob_id, 1), payload(8));
+            let mut batch = OwnedWriteBatch::with_capacity(db.fjall().inner().clone(), 4);
+            let (staging, chunks) = (&space.storage.staging, &space.storage.chunks);
+            batch.insert(staging.keyspace().inner(), staging.stored(&blob_id), [0u8; 0]);
+            batch.insert(chunks.keyspace().inner(), chunks.stored(&chunk_key(&blob_id, 0)), payload(8));
+            batch.insert(chunks.keyspace().inner(), chunks.stored(&chunk_key(&blob_id, 1)), payload(8));
             batch.commit()?;
 
             assert_eq!(1, staging_entry_count(&db));
@@ -1245,7 +1158,7 @@ mod tests {
         let db = open_space(dir.path())?;
         assert_eq!(0, staging_entry_count(&db));
         assert_eq!(4, chunk_entry_count(&db));
-        assert_eq!(Some(payload(30)), db.state().read_all(&NoTx, [5; 16])?);
+        assert_eq!(Some(payload(30)), db.read_all(&NoTx, [5; 16])?);
         Ok(())
     }
 }

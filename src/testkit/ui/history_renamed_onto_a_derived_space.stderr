@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `RenameNames`, field `names`: `contacts/index` is a derived space, which migrations can't name. Its derivation rebuilds it instead.
+  --> src/testkit/ui/history_renamed_onto_a_derived_space.rs:24:24
+   |
+24 | #[schema(migrations = [RenameNames])]
+   |                        ^^^^^^^^^^^ evaluation of `_::_` failed here

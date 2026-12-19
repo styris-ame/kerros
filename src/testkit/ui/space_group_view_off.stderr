@@ -1,0 +1,5 @@
+error[E0599]: no method named `spaces` found for reference `&ContactSpaces` in the current scope
+  --> src/testkit/ui/space_group_view_off.rs:11:12
+   |
+11 |     spaces.spaces().names
+   |            ^^^^^^ method not found in `&ContactSpaces`

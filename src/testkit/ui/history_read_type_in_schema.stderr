@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `TagContacts`, field `contacts`: it leaves `contacts/contacts` as `RkyvSpace<u32, u32>`, but the schema declares it as `RkyvSpace<u32, u64>`
+  --> src/testkit/ui/history_read_type_in_schema.rs:33:39
+   |
+33 | #[schema(migrations = [AddRememberMe, TagContacts])]
+   |                                       ^^^^^^^^^^^ evaluation of `_::_` failed here

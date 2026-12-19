@@ -1,10 +1,14 @@
+//! Inverted index of a search space.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use anyhow::{Context, Result, ensure};
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx, Slice};
+use fjall::{OptimisticTxDatabase, OptimisticWriteTx, Slice};
 
 use crate::Readable;
+use crate::prefix::RangeIter;
+use crate::space::{RawSpace, ensure_storable, storable};
 
 use super::tokenizer::tokenize_positions;
 
@@ -21,7 +25,7 @@ pub(super) type Visible<'a> = dyn FnMut(&[u8], &[u8]) -> bool + 'a;
 /// A term's postings in one document, one for each part that counts and holds it
 type Found = Vec<(Vec<u8>, Slice)>;
 
-/// Version-agnostic inverted index operating on raw document ids.
+/// An inverted index over raw document ids.
 ///
 /// A document is made of parts: its main text, which every search counts, and
 /// any number of named parts a search can leave out, so one document can show
@@ -35,11 +39,10 @@ type Found = Vec<(Vec<u8>, Slice)>;
 /// independent point inserts and removes. A term's posting list is a prefix
 /// scan, already sorted by id body, which lets multi-term queries intersect by
 /// merge. Each part's term set is stored separately so reindexing writes only
-/// the postings that actually changed. Callers that need versioning fold the
-/// version into the document id; this core never inspects it.
+/// the postings that actually changed.
 pub(super) struct Index {
-    pub(super) postings: OptimisticTxKeyspace,
-    pub(super) documents: OptimisticTxKeyspace,
+    pub(super) postings: RawSpace,
+    pub(super) documents: RawSpace,
     pub(super) database: OptimisticTxDatabase,
 }
 
@@ -91,43 +94,46 @@ impl Index {
     /// The bodies of every part a document holds, found by its head
     fn bodies(&self, tx: &impl Readable, head: &[u8]) -> Result<Vec<Slice>> {
         let mut bodies = Vec::new();
-        for guard in tx.prefix(&self.database, &self.documents, head) {
-            bodies.push(guard.key()?);
+        for guard in self.documents.scan(tx, head) {
+            bodies.push(Slice::from(self.documents.body(&guard.key()?)));
         }
         Ok(bodies)
     }
 
     fn index_body(&self, tx: &mut OptimisticWriteTx, id_body: &[u8], content: &str, min_token_length: usize) -> Result<()> {
-        let new_positions = tokenize_positions(content, min_token_length);
+        ensure_storable(&self.documents.stored(id_body), self.documents.tree())?;
+        let mut new_positions = tokenize_positions(content, min_token_length);
+        // A word too long for its posting's key is left out, as a word no search would type
+        new_positions.retain(|term, _| storable(&self.postings.stored(&posting_key(term, id_body))));
         let old_counts = self.document_counts(&*tx, id_body)?;
 
         for term in old_counts.keys() {
             if !new_positions.contains_key(term) {
-                tx.remove(&self.postings, posting_key(term, id_body));
+                self.postings.remove(tx, &posting_key(term, id_body));
             }
         }
         // Postings carry positions, not just a count, so a term whose count is
         // unchanged can still have moved. Every current term's posting is rewritten
         // to keep its positions fresh.
         for (term, positions) in &new_positions {
-            tx.insert(&self.postings, posting_key(term, id_body), encode_posting(positions));
+            self.postings.insert(tx, &posting_key(term, id_body), encode_posting(positions))?;
         }
 
         if new_positions.is_empty() {
-            tx.remove(&self.documents, id_body);
+            self.documents.remove(tx, id_body);
         } else {
             let new_counts: BTreeMap<String, u32> =
                 new_positions.iter().map(|(term, positions)| (term.clone(), positions.len() as u32)).collect();
-            tx.insert(&self.documents, id_body, encode_counts(&new_counts));
+            self.documents.insert(tx, id_body, encode_counts(&new_counts))?;
         }
 
         Ok(())
     }
 
     fn remove_body(&self, tx: &mut OptimisticWriteTx, id_body: &[u8]) -> Result<()> {
-        if let Some(bytes) = tx.take(&self.documents, id_body)? {
+        if let Some(bytes) = self.documents.take(tx, id_body)? {
             for term in decode_counts(bytes.as_ref()).keys() {
-                tx.remove(&self.postings, posting_key(term, id_body));
+                self.postings.remove(tx, &posting_key(term, id_body));
             }
         }
         Ok(())
@@ -137,7 +143,7 @@ impl Index {
     /// ids of the documents found.
     ///
     /// Each clause is a set of terms that must all be present (AND). `required`
-    /// clauses gate membership — a document must satisfy every one. With no
+    /// clauses gate membership, and a document must satisfy every one. With no
     /// required clauses the optionals are OR'd instead, and a document must
     /// satisfy at least one to appear. Documents satisfying any negative clause
     /// are dropped.
@@ -148,10 +154,10 @@ impl Index {
     /// the document nor keep it out.
     ///
     /// Ranking is, in priority order:
-    ///   1. coverage — how many optional clauses the document matches. A strict
+    ///   1. coverage, how many optional clauses the document matches. A strict
     ///      gate above the score: matching more of the requested optional words
     ///      always wins (every survivor already matches all required clauses).
-    ///   2. relevance — an additive score summed over the matched query terms:
+    ///   2. relevance, an additive score summed over the matched query terms:
     ///        * word match: `WORD_MATCH_BASE` (10) + the term's length, so any
     ///          match is worth at least 10 and a longer, more specific word more;
     ///        * frequency: +1 per extra occurrence of a term over the parts that
@@ -239,7 +245,7 @@ impl Index {
         visible: &mut Visible,
     ) -> Result<()> {
         for &column in columns {
-            let mut cursor = TermCursor::open(tx, &self.database, &self.postings, &terms[column])?;
+            let mut cursor = TermCursor::open(tx, &self.postings, &terms[column])?;
             for (row, head) in heads.iter().enumerate() {
                 cursor.seek(head)?;
                 postings[row * terms.len() + column] = cursor.take_document(head, visible)?;
@@ -261,7 +267,7 @@ impl Index {
 
         let mut cursors = Vec::with_capacity(terms.len());
         for term in terms {
-            let mut cursor = TermCursor::open(tx, &self.database, &self.postings, term)?;
+            let mut cursor = TermCursor::open(tx, &self.postings, term)?;
             cursor.settle(visible)?;
             if cursor.head().is_none() {
                 return Ok(Vec::new());
@@ -308,7 +314,7 @@ impl Index {
     }
 
     fn document_counts(&self, tx: &impl Readable, id_body: &[u8]) -> Result<BTreeMap<String, u32>> {
-        match tx.get(&self.documents, id_body)? {
+        match self.documents.get(tx, id_body)? {
             Some(bytes) => Ok(decode_counts(bytes.as_ref())),
             None => Ok(BTreeMap::new()),
         }
@@ -365,26 +371,24 @@ const SEEK_STEPS: usize = 64;
 /// Walks one term's posting list in id order, holding the current id body and posting.
 struct TermCursor<'a, R: Readable> {
     tx: &'a R,
-    database: &'a OptimisticTxDatabase,
-    keyspace: &'a OptimisticTxKeyspace,
+    postings: &'a RawSpace,
     prefix: Vec<u8>,
     upper: Vec<u8>,
-    iter: fjall::Iter,
+    iter: RangeIter,
     current: Option<(Vec<u8>, Slice)>,
 }
 
 impl<'a, R: Readable> TermCursor<'a, R> {
-    fn open(tx: &'a R, database: &'a OptimisticTxDatabase, keyspace: &'a OptimisticTxKeyspace, term: &str) -> Result<Self> {
+    fn open(tx: &'a R, postings: &'a RawSpace, term: &str) -> Result<Self> {
         let mut prefix = Vec::with_capacity(term.len() + 1);
         prefix.extend_from_slice(term.as_bytes());
         prefix.push(SEPARATOR);
         let mut upper = prefix.clone();
         *upper.last_mut().unwrap() = SEPARATOR + 1;
-        let iter = tx.range(database, keyspace, (Bound::Included(prefix.clone()), Bound::Excluded(upper.clone())));
+        let iter = postings.scan_bounds(tx, (Bound::Included(prefix.clone()), Bound::Excluded(upper.clone())));
         let mut cursor = Self {
             tx,
-            database,
-            keyspace,
+            postings,
             prefix,
             upper,
             iter,
@@ -418,7 +422,7 @@ impl<'a, R: Readable> TermCursor<'a, R> {
         let mut lower = Vec::with_capacity(self.prefix.len() + target.len());
         lower.extend_from_slice(&self.prefix);
         lower.extend_from_slice(target);
-        self.iter = self.tx.range(self.database, self.keyspace, (Bound::Included(lower), Bound::Excluded(self.upper.clone())));
+        self.iter = self.postings.scan_bounds(self.tx, (Bound::Included(lower), Bound::Excluded(self.upper.clone())));
         self.pull()
     }
 
@@ -455,7 +459,7 @@ impl<'a, R: Readable> TermCursor<'a, R> {
         self.current = match self.iter.next() {
             Some(guard) => {
                 let (key, value) = guard.into_inner()?;
-                Some((key.as_ref()[self.prefix.len()..].to_vec(), value))
+                Some((self.postings.body(&key)[self.prefix.len()..].to_vec(), value))
             }
             None => None,
         };
@@ -525,8 +529,8 @@ const PROXIMITY_ADJACENT_BONUS: u64 = 8;
 /// position after the anchor; the bonus decays with the tokens skipped and the
 /// anchor advances. A term with no later position (or an absent term) breaks the
 /// chain, which re-anchors at that term's earliest position. This is purely
-/// additive on top of the base score, so reversed or scattered matches simply
-/// earn no bonus rather than being penalized.
+/// additive on top of the base score. Reversed or scattered matches earn no bonus
+/// rather than being penalized.
 fn proximity_boost(positions_in_order: &[Vec<u32>]) -> u64 {
     let mut boost = 0u64;
     let mut anchor: Option<u32> = None;
@@ -551,8 +555,8 @@ fn proximity_boost(positions_in_order: &[Vec<u32>]) -> u64 {
 }
 
 /// Posting value: `varint(count) ++ delta-encoded ascending positions`. The
-/// leading count keeps [`decode_count`] (and legacy count-only postings) valid;
-/// positions follow for proximity scoring.
+/// leading count is what [`decode_count`] reads, and the positions follow for
+/// proximity scoring.
 pub(super) fn encode_posting(positions: &[u32]) -> Slice {
     let mut buf = Vec::with_capacity(positions.len() + 1);
     write_varint(&mut buf, positions.len() as u64);
@@ -564,19 +568,13 @@ pub(super) fn encode_posting(positions: &[u32]) -> Slice {
     Slice::from(buf)
 }
 
-/// Decodes a posting value back to a count (its leading varint). Legacy empty
-/// postings (written before counts existed) decode as 1.
+/// Decodes a posting value back to a count (its leading varint)
 pub(super) fn decode_count(bytes: &[u8]) -> u32 {
-    let mut pos = 0;
-    match read_varint(bytes, &mut pos) {
-        Some(value) => value.min(u32::MAX as u64) as u32,
-        None => 1,
-    }
+    read_varint(bytes, &mut 0).map_or(0, |value| value.min(u32::MAX as u64) as u32)
 }
 
 /// Decodes a posting value's positions. The leading count is skipped, then the
-/// delta-encoded positions are accumulated. Legacy count-only postings have no
-/// deltas and yield an empty list (no proximity contribution until reindexed).
+/// delta-encoded positions are accumulated.
 pub(super) fn decode_positions(bytes: &[u8]) -> Vec<u32> {
     let mut pos = 0;
     if read_varint(bytes, &mut pos).is_none() {

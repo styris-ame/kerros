@@ -1,23 +1,21 @@
-//! Rows: reading with `scan`, `get` and `key`, and editing one row at a time with `insert`,
-//! `replace` and `delete`.
+//! Row routes, reading with `scan`, `get` and `key` and editing with `insert`, `replace` and `delete`.
 
 use std::iter::Peekable;
 use std::ops::Bound;
 
 use axum::extract::{Extension, Path, Request, State};
 use axum::response::Response;
-use fjall::{OptimisticTxKeyspace, OptimisticWriteTx, Slice, Snapshot};
+use fjall::{OptimisticWriteTx, Slice, Snapshot};
 use zerompk::Value;
 
-use crate::Readable;
-use crate::overseer::catalog::{SpaceKind, keyspace_name};
-use crate::overseer::codec::{KeyRead, PrefixLayout, ReadContext, ValueRead};
+use crate::overseer::catalog::SpaceKind;
+use crate::overseer::codec::{KeyRead, ReadContext, ValueRead};
 use crate::overseer::{
     Access, ApiError, AuditAction, AuditEvent, AuditRow, Data, Grant, Live, OverseerDeleteRequest, OverseerDirection,
     OverseerGetRequest, OverseerInsertRequest, OverseerKeyRequest, OverseerKeyResponse, OverseerPage, OverseerReplaceRequest,
-    OverseerRow, OverseerRowFlags, OverseerRowVersion, OverseerScanRequest, OverseerWriteResponse, Provider, Raw, decode,
-    space_call, space_write,
+    OverseerRow, OverseerRowFlags, OverseerScanRequest, OverseerWriteResponse, Provider, Raw, decode, space_call, space_write,
 };
+use crate::space::RawSpace;
 
 pub(crate) async fn scan(
     State(provider): State<Provider>,
@@ -84,8 +82,8 @@ pub(crate) async fn delete(
 
 type Entries = Box<dyn Iterator<Item = fjall::Result<(Slice, Slice)>>>;
 
-/// The entries of several keyspaces in key order, each key once, with the value of the first
-/// keyspace holding it. A held blob's row is in any of its variants' manifests.
+/// The entries of several parts in key order, each key once, with the value of the first part
+/// holding it. A held blob's row is in any of its variants' manifests.
 struct Merged {
     sources: Vec<Peekable<Entries>>,
     backward: bool,
@@ -172,25 +170,6 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// The versions a stored key starts with, which may be older than the current ones.
-fn version_of(layout: PrefixLayout, key: &[u8]) -> Option<OverseerRowVersion> {
-    match layout {
-        PrefixLayout::None => None,
-        PrefixLayout::KeyValueVersion {
-            ..
-        } => Some(OverseerRowVersion {
-            key: *key.first()?,
-            value: key.get(1).copied(),
-        }),
-        PrefixLayout::KeyVersion {
-            ..
-        } => Some(OverseerRowVersion {
-            key: *key.first()?,
-            value: None,
-        }),
-    }
-}
-
 /// What happens to a value over the limit: a page leaves it out, and a full read refuses it.
 #[derive(Clone, Copy)]
 enum ValueCap {
@@ -226,7 +205,7 @@ impl Live {
             return Err(ApiError::invalid(format!("A page holds 1 to {} rows", self.limits.page_rows)));
         }
         let space = &self.space(index).space;
-        let approx_total = space.rows.iter().map(|rows| rows.approximate_len() as u64).max().unwrap_or(0);
+        let approx_total = self.approx_total(index);
         let Some(range) = bounds(request)? else {
             return Ok(OverseerPage {
                 rows: Vec::new(),
@@ -242,7 +221,11 @@ impl Live {
             .rows
             .iter()
             .map(|rows| {
-                let entries = Readable::range(&snapshot, &self.database, rows, range.clone()).map(fjall::Guard::into_inner);
+                let start = rows.scope().len();
+                let entries = rows.scan_bounds(&snapshot, range.clone()).map(move |guard| {
+                    let (stored, value) = guard.into_inner()?;
+                    Ok((Slice::from(&stored[start..]), value))
+                });
                 let entries: Entries = if backward {
                     Box::new(entries.rev())
                 } else {
@@ -295,12 +278,23 @@ impl Live {
         })
     }
 
+    /// The space's estimated row count. A held blob row is in any of its variants' manifests, so
+    /// that's the largest of theirs.
+    fn approx_total(&self, index: usize) -> Option<u64> {
+        let mut total = Some(0);
+        for rows in &self.space(index).space.rows {
+            let items = rows.estimate().map(|estimate| estimate.items);
+            total = total.zip(items).map(|(total, items)| total.max(items));
+        }
+        total
+    }
+
     pub(crate) fn get(&self, index: usize, request: &OverseerGetRequest<'_>) -> Result<OverseerRow, ApiError> {
         let snapshot = self.database.read_tx();
         let key = &request.key.0;
         let mut stored = None;
         for rows in &self.space(index).space.rows {
-            stored = Readable::get(&snapshot, rows, key)?;
+            stored = rows.get(&snapshot, key)?;
             if stored.is_some() {
                 break;
             }
@@ -320,7 +314,7 @@ impl Live {
         let snapshot = self.database.read_tx();
         let mut exists = false;
         for rows in &space.rows {
-            exists = Readable::contains_key(&snapshot, rows, &raw)?;
+            exists = rows.contains(&snapshot, &raw)?;
             if exists {
                 break;
             }
@@ -347,7 +341,6 @@ impl Live {
         let mut row = OverseerRow {
             key: Raw::owned(key),
             key_value: None,
-            version: version_of(space.layout, key),
             value: None,
             target_key: None,
             raw: None,
@@ -359,7 +352,6 @@ impl Live {
 
         match space.codec.read_key(key) {
             KeyRead::Decoded(value) => row.key_value = Some(Data(value)),
-            KeyRead::StaleVersion => row.flags.stale_version = true,
             KeyRead::Undecodable(error) => {
                 row.flags.undecodable_key = true;
                 errors.push(format!("The key doesn't decode: {error}"));
@@ -371,7 +363,6 @@ impl Live {
         } else {
             match read.value {
                 ValueRead::Unread => row.flags.truncated = true,
-                _ if row.flags.stale_version => row.raw = Some(Raw::owned(stored)),
                 ValueRead::Corrupt(error) => {
                     row.flags.corrupt_value = true;
                     row.raw = Some(Raw::owned(stored));
@@ -393,13 +384,12 @@ impl Live {
         Ok(row)
     }
 
-    /// For an alias row with a target space, the target row's full stored key: the target's
-    /// current version prefix in front of the key the alias stores. The target's rows are all
-    /// under its current versions once it has opened, so `get` on it finds the row.
+    /// For an alias row with a target space, the target row's full key, which is the key the alias
+    /// stores, so `get` on the target finds the row.
     fn target_key(&self, index: usize, stored: &[u8]) -> Option<Raw<'static>> {
-        let target = self.space(self.targets[index]?).space.layout;
+        self.targets[index]?;
         let body = self.space(index).space.codec.target_body(stored)?;
-        Some(Raw::owned([target.current().as_slice(), body].concat()))
+        Some(Raw::owned(body))
     }
 }
 
@@ -433,11 +423,10 @@ impl Live {
         let value = Slice::from(self.encode_value(index, &snapshot, &key, &request.value.0)?);
         let rows = self.rows(index);
         let mut tx = self.database.write_tx()?;
-        if let Some(current) = Readable::get(&tx, rows, &key)? {
+        if let Some(current) = rows.get(&tx, &key)? {
             return Err(ApiError::exists(self.shown_row(index, &snapshot, &key, &current)?));
         }
-        self.ensure_no_twin(index, &tx, &snapshot, &key)?;
-        tx.insert(rows, key.clone(), value.clone());
+        rows.insert(&mut tx, &key, value.clone()).map_err(|error| ApiError::invalid(format!("{error:#}")))?;
         let (after, row) = self.written(index, &snapshot, &key, value)?;
         self.commit(tx)?;
 
@@ -447,9 +436,9 @@ impl Live {
         })
     }
 
-    /// Replaces a row's whole value. A corrupt value under a current key can be replaced, which is
-    /// how it gets repaired, but a row under old versions or with an undecodable key can't, since a
-    /// current value under that key would be corrupt too.
+    /// Replaces a row's whole value. A corrupt value under a key that decodes can be replaced, which
+    /// is how it gets repaired, but a row with an undecodable key can't, since a value under that key
+    /// would be corrupt too.
     pub(crate) fn replace(
         &self,
         index: usize,
@@ -466,9 +455,10 @@ impl Live {
         if !matches!(self.space(index).space.codec.read_key(key), KeyRead::Decoded(_)) {
             return Err(ApiError::not_replaceable(self.shown_row(index, &snapshot, key, &before.stored)?));
         }
-        self.ensure_no_twin(index, &tx, &snapshot, key)?;
         let value = Slice::from(self.encode_value(index, &snapshot, key, &request.value.0)?);
-        tx.insert(self.rows(index), key.to_vec(), value.clone());
+        self.rows(index)
+            .insert(&mut tx, key, value.clone())
+            .map_err(|error| ApiError::invalid(format!("{error:#}")))?;
         let (after, row) = self.written(index, &snapshot, key, value)?;
         self.commit(tx)?;
 
@@ -479,8 +469,8 @@ impl Live {
         })
     }
 
-    /// Deletes a row, or in a blob space the blob, whose etag is its blob id. Rows under old
-    /// versions and with undecodable keys can be deleted too.
+    /// Deletes a row, or in a blob space the blob, whose etag is its blob id. Rows with undecodable
+    /// keys can be deleted too.
     pub(crate) fn delete(
         &self,
         index: usize,
@@ -494,11 +484,10 @@ impl Live {
         let snapshot = self.database.read_tx();
         let mut tx = self.database.write_tx()?;
         let before = self.matching(index, &tx, &snapshot, key, &request.if_match.0)?;
-        self.ensure_no_twin(index, &tx, &snapshot, key)?;
         self.ensure_no_holds(index, &tx, &snapshot, key, &before.stored)?;
         match &self.space(index).space.blobs {
             Some(blobs) => blobs.remove(&mut tx, key)?,
-            None => tx.remove(self.rows(index), key.to_vec()),
+            None => self.rows(index).remove(&mut tx, key),
         }
         self.commit(tx)?;
 
@@ -509,7 +498,7 @@ impl Live {
     }
 
     /// Refuses an edit the space doesn't allow, with the reason: any edit of a read-only or held
-    /// blob space, and anything but a delete in a blob space. Sealed spaces never get this far.
+    /// blob space, and anything but a delete in a blob space.
     fn ensure_editable(&self, index: usize, edit: AuditAction) -> Result<(), ApiError> {
         let entry = self.space(index);
         if let Some(reason) = entry.read_only() {
@@ -521,8 +510,8 @@ impl Live {
         Ok(())
     }
 
-    /// The one keyspace a writable space keeps its rows in.
-    fn rows(&self, index: usize) -> &OptimisticTxKeyspace {
+    /// The one part a writable space keeps its rows in.
+    fn rows(&self, index: usize) -> &RawSpace {
         &self.space(index).space.rows[0]
     }
 
@@ -561,8 +550,7 @@ impl Live {
         key: &[u8],
         if_match: &[u8],
     ) -> Result<AuditRow, ApiError> {
-        let stored =
-            Readable::get(tx, self.rows(index), key)?.ok_or_else(|| ApiError::not_found("There's no row under that key"))?;
+        let stored = self.rows(index).get(tx, key)?.ok_or_else(|| ApiError::not_found("There's no row under that key"))?;
         let row = self.audit_row(index, snapshot, key, stored)?;
         if row.etag[..] != *if_match {
             return Err(ApiError::stale(self.shown_row(index, snapshot, key, &row.stored)?));
@@ -586,26 +574,6 @@ impl Live {
         Ok(stored)
     }
 
-    /// Refuses to edit a current row whose key body is also stored under other versions the schema
-    /// map records, since the next open would migrate that row over the edit. The lookups are reads
-    /// of `tx`, so a twin written meanwhile fails the commit.
-    fn ensure_no_twin(&self, index: usize, tx: &OptimisticWriteTx, snapshot: &Snapshot, key: &[u8]) -> Result<(), ApiError> {
-        let layout = self.space(index).space.layout;
-        let Some(body) = layout.body(key).filter(|_| layout != PrefixLayout::None) else {
-            return Ok(());
-        };
-        let rows = self.rows(index);
-        // A versioned space's schema map entry is named after its rows' keyspace
-        let (keys, values) = self.schema_map.recorded_versions(tx, keyspace_name(rows))?;
-        for prefix in twin_prefixes(layout, keys, values) {
-            let twin = [prefix.as_slice(), body].concat();
-            if let Some(stored) = Readable::get(tx, rows, &twin)? {
-                return Err(ApiError::stale_twin(self.shown_row(index, snapshot, &twin, &stored)?));
-            }
-        }
-        Ok(())
-    }
-
     /// Refuses to delete a row that's still a holder in a held blob space, since nothing would
     /// release its holds afterwards and their blobs would be kept for good. The lookups are reads of
     /// `tx`, so a hold taken meanwhile fails the commit.
@@ -617,13 +585,10 @@ impl Live {
         key: &[u8],
         stored: &[u8],
     ) -> Result<(), ApiError> {
-        let Some(holder) = self.space(index).space.layout.body(key) else {
-            return Ok(());
-        };
         for &held in &self.holders[index] {
             let entry = self.space(held);
             if let Some(blobs) = &entry.space.blobs
-                && blobs.holds_anything(tx, holder)?
+                && blobs.holds_anything(tx, key)?
             {
                 return Err(ApiError::holds_blobs(&entry.id).with_row(self.shown_row(index, snapshot, key, stored)?));
             }
@@ -638,31 +603,170 @@ impl Live {
     }
 }
 
-/// Every version prefix the recorded key and value versions make, other than the current one.
-fn twin_prefixes(layout: PrefixLayout, mut keys: Vec<u8>, mut values: Vec<u8>) -> Vec<Vec<u8>> {
-    let mut prefixes: Vec<Vec<u8>> = match layout {
-        PrefixLayout::None => Vec::new(),
-        PrefixLayout::KeyValueVersion {
-            key,
-            value,
-        } => {
-            keys.push(key);
-            values.push(value);
-            keys.iter().flat_map(|&key| values.iter().map(move |&value| vec![key, value])).collect()
-        }
-        PrefixLayout::KeyVersion {
-            key,
-        } => {
-            keys.push(key);
-            keys.into_iter().map(|key| vec![key]).collect()
-        }
-    };
-    prefixes.sort();
-    prefixes.dedup();
-    prefixes.retain(|prefix| *prefix != layout.current());
-    prefixes
-}
-
 fn encoded_len(value: &impl zerompk::ToMessagePack) -> Result<usize, ApiError> {
     Ok(zerompk::to_msgpack_vec(value).map_err(anyhow::Error::from)?.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::{Result, anyhow};
+    use fjall::PersistMode;
+
+    use super::*;
+    use crate::database::{StageSpace, open_test};
+    use crate::overseer::catalog::to_value;
+    use crate::overseer::{Overseer, Principal};
+    use crate::prelude::*;
+    use crate::{
+        BlobOptions, BlobWriteTx, ChunkSize, DatabaseConfig, Dedicated, HeldBlobOptions, HeldBlobSpace, LargeBlobSpace, NoTx,
+        Placement, StoreSpace, Variant, encode_key,
+    };
+
+    type Rows = StoreSpace<u32, Slice>;
+    type Files = HeldBlobSpace<[u8; 16], u32, u32>;
+    type Docs = LargeBlobSpace<u32>;
+
+    fn event(action: AuditAction) -> AuditEvent {
+        let principal = Principal {
+            id: "test".to_owned(),
+            label: "test".to_owned(),
+        };
+        AuditEvent::new(principal, action, None)
+    }
+
+    /// The error code an Overseer call answered with
+    fn code<T: std::fmt::Debug>(result: Result<T, ApiError>) -> &'static str {
+        result.expect_err("the call is refused").code
+    }
+
+    fn ok<T>(result: Result<T, ApiError>) -> Result<T> {
+        result.map_err(|error| anyhow!("{}: {}", error.code, error.message))
+    }
+
+    /// Every edit, and the hold check before a delete, reads and writes only its own space's rows, under its id
+    #[test]
+    fn edits_stay_in_their_space_and_check_its_holds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open_test(DatabaseConfig::new(dir.path()), |group| {
+            let chunks = || Dedicated::new(1024 * 1024).blob(BlobOptions::default());
+            Ok((
+                Rows::stage(group, "rows", Placement::Shared)?,
+                Rows::stage(group, "other", Placement::Shared)?,
+                <Files as StageSpace>::stage(
+                    group,
+                    "files",
+                    HeldBlobOptions {
+                        blobs: vec![Variant::new("blobs")],
+                        chunks: chunks(),
+                    },
+                )?,
+                <Docs as StageSpace>::stage(group, "docs", chunks())?,
+            ))
+        })?;
+        let (rows, other, files, docs) = &*db;
+        let overseer = Overseer::builder(&db).build()?;
+        let live = ok(overseer.admit())?;
+        let index = |name: &str| live.catalog.find("test", name).expect("the space is in the catalog");
+        let slice = |bytes: &'static [u8]| Slice::from(bytes);
+
+        let mut tx = db.write_tx()?;
+        for number in [1, 3] {
+            other.insert(&mut tx, number, slice(b"other"))?;
+        }
+        rows.insert(&mut tx, 3, slice(b"holder"))?;
+        tx.commit()??;
+
+        let insert = |number: u32| {
+            let request = OverseerInsertRequest {
+                key: Data(to_value(&number)?),
+                value: Data(to_value(&bytes::Bytes::from_static(b"row"))?),
+            };
+            Ok::<_, anyhow::Error>(live.insert(index("rows"), &request, &mut event(AuditAction::Insert)))
+        };
+        let written = ok(insert(1)?)?.row.expect("the row is written");
+        assert_eq!(written.key.0, encode_key(&1u32));
+        assert_eq!(rows.get(&NoTx, 1)?, Some(slice(b"row")));
+        assert_eq!(other.get(&NoTx, 1)?, Some(slice(b"other")), "the same key in another space is left alone");
+        assert_eq!(code(insert(1)?), "exists");
+
+        let page = ok(live.scan(
+            index("rows"),
+            &OverseerScanRequest {
+                cursor: None,
+                dir: OverseerDirection::Forward,
+                limit: 10,
+                prefix: None,
+                from: None,
+                to: None,
+            },
+        ))?;
+        let keys: Vec<Vec<u8>> = page.rows.iter().map(|row| row.key.0.to_vec()).collect();
+        assert_eq!(keys, [encode_key(&1u32), encode_key(&3u32)]);
+
+        // `3` holds a blob, so it can't go until the hold does
+        let staged = files.stage(Variant::new("blobs"), b"blob", ChunkSize::MIN)?;
+        let mut tx = BlobWriteTx::new(db.write_tx()?);
+        files.commit_held(&mut tx, [1; 16], &[&staged], 3, 1)?;
+        tx.commit()??;
+        let delete = |space: &str, key: Vec<u8>| {
+            let row = live.get(
+                index(space),
+                &OverseerGetRequest {
+                    key: Raw::owned(key.clone()),
+                    full: false,
+                },
+            )?;
+            let request = OverseerDeleteRequest {
+                key: Raw::owned(key),
+                if_match: row.etag,
+            };
+            live.delete(index(space), &request, &mut event(AuditAction::Delete))
+        };
+        assert_eq!(code(delete("rows", encode_key(&3u32))), "holds_blobs");
+        let mut tx = db.write_tx()?;
+        assert!(files.release(&mut tx, [1; 16], 3, &1)?);
+        tx.commit()??;
+        ok(delete("rows", encode_key(&3u32)))?;
+        assert_eq!((rows.get(&NoTx, 3)?, other.get(&NoTx, 3)?), (None, Some(slice(b"other"))));
+
+        // A blob goes with its chunks
+        let staged = docs.stage(b"doc", ChunkSize::MIN)?;
+        let mut tx = BlobWriteTx::new(db.write_tx()?);
+        docs.commit(&mut tx, 5, &staged)?;
+        tx.commit()??;
+        db.persist(PersistMode::SyncAll)?;
+        ok(delete("docs", encode_key(&5u32)))?;
+        assert_eq!(docs.read_all(&NoTx, 5)?, None);
+        assert_eq!(docs.parts()[1].scan(&NoTx, &[]).count(), 0, "its chunks went too");
+        Ok(())
+    }
+
+    /// An empty key can't be stored in a space with a tree of its own, so an insert of one is refused as invalid
+    /// rather than panicking in lsm-tree, and the same key in `shared` is written
+    #[test]
+    fn an_insert_under_a_key_its_tree_cant_hold_is_refused_as_invalid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open_test(DatabaseConfig::new(dir.path()), |group| {
+            Ok((
+                StoreSpace::<String, Slice>::stage(group, "shared", Placement::Shared)?,
+                StoreSpace::<String, Slice>::stage(group, "own", Dedicated::new(1024 * 1024).into())?,
+            ))
+        })?;
+        let overseer = Overseer::builder(&db).build()?;
+        let live = ok(overseer.admit())?;
+        let insert = |name: &str| -> Result<Result<OverseerWriteResponse, ApiError>> {
+            let request = OverseerInsertRequest {
+                key: Data(to_value(&String::new())?),
+                value: Data(to_value(&bytes::Bytes::from_static(b"row"))?),
+            };
+            let index = live.catalog.find("test", name).expect("the space is in the catalog");
+            Ok(live.insert(index, &request, &mut event(AuditAction::Insert)))
+        };
+        assert_eq!(code(insert("own")?), "invalid");
+        ok(insert("shared")?)?;
+        let (shared, own) = &*db;
+        assert_eq!(shared.get(&NoTx, "")?, Some(Slice::from(&b"row"[..])));
+        assert!(own.is_empty(&NoTx)?);
+        Ok(())
+    }
 }

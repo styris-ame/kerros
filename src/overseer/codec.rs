@@ -5,95 +5,20 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use easy_rkyv::Rkyv;
-use fjall::{OptimisticTxKeyspace, OptimisticWriteTx, Snapshot};
-use migrateable::Migrateable;
-use rkyv::api::high::{HighDeserializer, HighSerializer, HighValidator};
-use rkyv::bytecheck::CheckBytes;
-use rkyv::ser::allocator::ArenaHandle;
-use rkyv::{Archive, Deserialize, Portable, Serialize, rancor};
+use fjall::{OptimisticWriteTx, Snapshot};
 use zerompk::Value;
 
 use crate::large_blob_space::BlobManifest;
-use crate::overseer::catalog::sealed::KeyCodec;
 use crate::overseer::catalog::{
-    OverseerKey, OverseerStoreValue, OverseerValue, Registration, SpaceKind, SpaceTypes, TypeSlot, from_value, keyspace_name,
-    to_value,
+    OverseerKey, OverseerStoreValue, OverseerValue, Registration, SpaceKind, SpaceTypes, TypeSlot, from_value, to_value,
 };
-use crate::{HeldBlobSpace, HoldReason, KeySource, LargeBlobReader, LargeBlobSpace, Readable, Variant};
-
-/// What rkyv needs to check and rebuild a stored value. Every type the rkyv spaces accept has it.
-pub(crate) trait RkyvValue:
-    Archive<
-        Archived: Portable
-                      + Deserialize<Self, HighDeserializer<rancor::Error>>
-                      + for<'a> CheckBytes<HighValidator<'a, rancor::Error>>,
-    > + for<'a> Serialize<HighSerializer<Vec<u8>, ArenaHandle<'a>, rancor::Error>>
-    + Sized
-{
-}
-
-impl<T> RkyvValue for T where
-    T: Archive<
-            Archived: Portable
-                          + Deserialize<T, HighDeserializer<rancor::Error>>
-                          + for<'a> CheckBytes<HighValidator<'a, rancor::Error>>,
-        > + for<'a> Serialize<HighSerializer<Vec<u8>, ArenaHandle<'a>, rancor::Error>>
-{
-}
-
-/// The version bytes in front of each stored key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PrefixLayout {
-    None,
-    KeyValueVersion {
-        key: u8,
-        value: u8,
-    },
-    KeyVersion {
-        key: u8,
-    },
-}
-
-impl PrefixLayout {
-    fn versioned<K: Migrateable, V: Migrateable>() -> Self {
-        Self::KeyValueVersion {
-            key: K::CURRENT_VERSION,
-            value: V::CURRENT_VERSION,
-        }
-    }
-
-    fn key_versioned<K: Migrateable>() -> Self {
-        Self::KeyVersion {
-            key: K::CURRENT_VERSION,
-        }
-    }
-
-    /// The prefix the current versions are stored under.
-    pub(crate) fn current(self) -> Vec<u8> {
-        match self {
-            Self::None => Vec::new(),
-            Self::KeyValueVersion {
-                key,
-                value,
-            } => vec![key, value],
-            Self::KeyVersion {
-                key,
-            } => vec![key],
-        }
-    }
-
-    /// A stored key without its prefix, or `None` for a key stored under other versions.
-    pub(crate) fn body(self, stored: &[u8]) -> Option<&[u8]> {
-        stored.strip_prefix(self.current().as_slice())
-    }
-}
+use crate::space::RawSpace;
+use crate::{HeldBlobSpace, HoldReason, KeySource, LargeBlobReader, LargeBlobSpace, RkyvValue, Variant};
 
 /// How a stored key reads back.
 #[derive(Debug, PartialEq)]
 pub(crate) enum KeyRead {
     Decoded(Value<'static>),
-    /// Stored under versions older than the current ones, so the current key type can't read it
-    StaleVersion,
     Undecodable(String),
 }
 
@@ -156,8 +81,6 @@ pub(crate) fn etag_of(stored: &[u8]) -> [u8; 16] {
     xxhash_rust::xxh3::xxh3_128(stored).to_be_bytes()
 }
 
-const NOT_CURRENT: &str = "The row isn't stored under the current versions";
-
 /// Runs code that converts stored bytes, turning a panic in a type's own conversion (a hand-written
 /// `TryFrom` or decode) into an error, so bad bytes can't take a request down.
 fn guarded<T>(convert: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -174,7 +97,7 @@ fn panic_message(panic: &(dyn Any + Send)) -> &str {
 }
 
 /// What reading a value can need besides its bytes: the snapshot the row came from, for kinds whose
-/// row spans other keyspaces, how many holds to show per held blob, and whether to decode the
+/// row spans other parts, how many holds to show per held blob, and whether to decode the
 /// value at all or only work out its etag and size.
 pub(crate) struct ReadContext<'a> {
     pub(crate) snapshot: &'a Snapshot,
@@ -188,62 +111,54 @@ pub(crate) struct ReadContext<'a> {
 /// nothing half-encoded can be written.
 pub(crate) trait RowCodec: Send + Sync {
     fn read_key(&self, stored: &[u8]) -> KeyRead;
-    /// The full stored key, with the current version prefix.
+    /// The full key, the stored key without the space's id.
     fn encode_key(&self, key: &Value<'_>) -> Result<Vec<u8>>;
-    /// Reads a row's value. A row stored under other versions reads as corrupt, since its value
-    /// isn't the current type either.
+    /// Reads a row's value. A value its type can't read reads as corrupt.
     fn read_value(&self, context: &ReadContext<'_>, stored_key: &[u8], stored: &[u8]) -> fjall::Result<RowValue>;
     /// The value as the space's own writes store it, byte for byte.
     fn encode_value(&self, value: &Value<'_>) -> Result<Vec<u8>>;
-    /// For an alias, the target's key as stored without its version prefix, which is the value
-    /// without the alias's own.
+    /// For an alias, the target's key as stored, which is the whole value.
     fn target_body<'a>(&self, stored: &'a [u8]) -> Option<&'a [u8]>;
+    /// The key `body` holds, a stored key without the space's id, written back out by its type, which hands
+    /// `prefixes` every prefix it generates for it
+    fn reencode_key(&self, body: &[u8], prefixes: &mut dyn FnMut(&[u8])) -> Result<Vec<u8>>;
+    /// [`reencode_key`](Self::reencode_key) for an alias's value, `body` being the target's key. Fails for any other
+    /// kind of space.
+    fn reencode_target(&self, body: &[u8], prefixes: &mut dyn FnMut(&[u8])) -> Result<Vec<u8>>;
 }
 
 /// The value half of a [`RowCodec`].
 trait Values: Send + Sync + 'static {
-    /// `key` is the row's key without its version prefix.
+    /// `key` is the row's key without the space's id.
     fn read(&self, context: &ReadContext<'_>, key: &[u8], stored: &[u8]) -> fjall::Result<RowValue>;
-    /// A row whose key is stored under other versions.
-    fn read_stale(&self, stored: &[u8]) -> RowValue {
-        RowValue::of_bytes(stored, ValueRead::Corrupt(NOT_CURRENT.to_owned()))
-    }
     fn encode(&self, value: &Value<'_>) -> Result<Vec<u8>>;
     fn target_body<'a>(&self, _stored: &'a [u8]) -> Option<&'a [u8]> {
         None
     }
+    fn reencode_target(&self, _body: &[u8], _prefixes: &mut dyn FnMut(&[u8])) -> Result<Vec<u8>> {
+        Err(anyhow!("Only an alias's values are keys"))
+    }
 }
 
 struct Codec<K, V> {
-    layout: PrefixLayout,
     values: V,
     _key: PhantomData<fn() -> K>,
 }
 
 impl<K: OverseerKey, V: Values> RowCodec for Codec<K, V> {
     fn read_key(&self, stored: &[u8]) -> KeyRead {
-        let Some(body) = self.layout.body(stored) else {
-            return if stored.len() < self.layout.current().len() {
-                KeyRead::Undecodable("The key is shorter than its version prefix".to_owned())
-            } else {
-                KeyRead::StaleVersion
-            };
-        };
-        match guarded(|| K::raw_to_value(body)) {
+        match guarded(|| K::raw_to_value(stored)) {
             Ok(key) => KeyRead::Decoded(key),
             Err(error) => KeyRead::Undecodable(format!("{error:#}")),
         }
     }
 
     fn encode_key(&self, key: &Value<'_>) -> Result<Vec<u8>> {
-        Ok([self.layout.current(), guarded(|| K::value_to_raw(key))?].concat())
+        guarded(|| K::value_to_raw(key))
     }
 
     fn read_value(&self, context: &ReadContext<'_>, stored_key: &[u8], stored: &[u8]) -> fjall::Result<RowValue> {
-        match self.layout.body(stored_key) {
-            Some(key) => self.values.read(context, key, stored),
-            None => Ok(self.values.read_stale(stored)),
-        }
+        self.values.read(context, stored_key, stored)
     }
 
     fn encode_value(&self, value: &Value<'_>) -> Result<Vec<u8>> {
@@ -252,6 +167,14 @@ impl<K: OverseerKey, V: Values> RowCodec for Codec<K, V> {
 
     fn target_body<'a>(&self, stored: &'a [u8]) -> Option<&'a [u8]> {
         self.values.target_body(stored)
+    }
+
+    fn reencode_key(&self, body: &[u8], prefixes: &mut dyn FnMut(&[u8])) -> Result<Vec<u8>> {
+        guarded(|| K::reencode(body, prefixes))
+    }
+
+    fn reencode_target(&self, body: &[u8], prefixes: &mut dyn FnMut(&[u8])) -> Result<Vec<u8>> {
+        guarded(|| self.values.reencode_target(body, prefixes))
     }
 }
 
@@ -283,37 +206,26 @@ impl<M: 'static, V: OverseerStoreValue<M>> Values for StoreValues<V, M> {
     }
 }
 
-/// Values that are keys of the target space. A versioned alias keeps two version bytes in front of
-/// each value. Reads strip them, and writes store the alias's own versions there, exactly as its
+/// Values that are keys of the target space, stored as the target stores them, exactly as the alias's
 /// `insert` does whatever key it's given, so a value Overseer wrote is the same bytes the app would.
-struct AliasValues<V> {
-    /// The alias's own key and value versions, for a versioned alias
-    versions: Option<[u8; 2]>,
-    _value: PhantomData<fn() -> V>,
-}
+struct AliasValues<V>(PhantomData<fn() -> V>);
 
 impl<V: OverseerKey> Values for AliasValues<V> {
     fn read(&self, context: &ReadContext<'_>, _: &[u8], stored: &[u8]) -> fjall::Result<RowValue> {
-        let value = ValueRead::decode(context, || {
-            let body = self.target_body(stored).ok_or_else(|| anyhow!("The alias value is shorter than its version prefix"))?;
-            V::raw_to_value(body)
-        });
+        let value = ValueRead::decode(context, || V::raw_to_value(stored));
         Ok(RowValue::of_bytes(stored, value))
     }
 
     fn target_body<'a>(&self, stored: &'a [u8]) -> Option<&'a [u8]> {
-        match self.versions {
-            Some(_) => stored.get(2..),
-            None => Some(stored),
-        }
+        Some(stored)
     }
 
     fn encode(&self, value: &Value<'_>) -> Result<Vec<u8>> {
-        let body = V::value_to_raw(value)?;
-        Ok(match self.versions {
-            Some(versions) => [&versions[..], &body].concat(),
-            None => body,
-        })
+        V::value_to_raw(value)
+    }
+
+    fn reencode_target(&self, body: &[u8], prefixes: &mut dyn FnMut(&[u8])) -> Result<Vec<u8>> {
+        V::reencode(body, prefixes)
     }
 }
 
@@ -339,54 +251,32 @@ impl Values for BlobValues {
         Ok(RowValue::of_manifest(stored, |manifest| ValueRead::Decoded(manifest_value(manifest, true))))
     }
 
-    /// A blob's manifest doesn't depend on its key's version, so only the value is flagged.
-    fn read_stale(&self, stored: &[u8]) -> RowValue {
-        RowValue::of_manifest(stored, |_| ValueRead::Corrupt(NOT_CURRENT.to_owned()))
-    }
-
     fn encode(&self, _: &Value<'_>) -> Result<Vec<u8>> {
         not_writable("Blob")
     }
 }
 
-/// A held blob row is every variant's manifest and the holds, read from the space's own keyspaces.
-struct HeldValues<K, H, R>
-where
-    K: Migrateable,
-    K::Current: OverseerKey,
-    H: Migrateable,
-    H::Current: OverseerKey,
-    R: Migrateable,
-    R::Current: HoldReason,
-{
+/// A held blob row is every variant's manifest and the holds, read from the space's own parts.
+struct HeldValues<K, H, R> {
     space: HeldBlobSpace<K, H, R>,
 }
 
-impl<K, H, R> Values for HeldValues<K, H, R>
-where
-    K: Migrateable + 'static,
-    K::Current: OverseerKey,
-    H: Migrateable + 'static,
-    H::Current: OverseerKey,
-    R: Migrateable + 'static,
-    R::Current: HoldReason + OverseerValue,
-{
+impl<K: OverseerKey, H: OverseerKey, R: HoldReason + OverseerValue> Values for HeldValues<K, H, R> {
     fn read(&self, context: &ReadContext<'_>, key: &[u8], _: &[u8]) -> fjall::Result<RowValue> {
         // Everything is read before anything is decoded, so only storage errors fail the read
-        let segment = [&[K::CURRENT_VERSION][..], key].concat();
         let mut manifests = Vec::new();
-        for (name, space) in self.space.variant_spaces() {
-            manifests.push((name, Readable::get(context.snapshot, space.manifests(), &segment)?));
+        for (variant, space) in self.space.variant_spaces() {
+            manifests.push((variant.name(), space.manifests().get(context.snapshot, key)?));
         }
         // Every hold is counted, but only the shown ones are kept, so a blob with many holds costs
         // no more memory than one with the most a row shows. A row that's only identified skips them.
         let mut holds = Vec::new();
         let mut hold_count = 0_u64;
         let mut unreadable = false;
-        let shown_holds = context.decode.then(|| self.space.raw_holds(context.snapshot, &segment));
+        let shown_holds = context.decode.then(|| self.space.raw_holds(context.snapshot, key));
         for entry in shown_holds.into_iter().flatten() {
             let (holds_key, value) = entry?;
-            let belongs = HeldBlobSpace::<K, H, R>::hold_belongs(&segment, &value);
+            let belongs = HeldBlobSpace::<K, H, R>::hold_belongs(key, &value);
             if belongs == Some(false) {
                 continue;
             }
@@ -431,10 +321,10 @@ where
             }
             let mut shown = Vec::with_capacity(holds.len());
             for (holds_key, value) in &holds {
-                let (holder, stored) = HeldBlobSpace::<K, H, R>::decode_hold(&segment, holds_key, value)?
+                let (holder, stored) = HeldBlobSpace::<K, H, R>::decode_hold(key, holds_key, value)?
                     .ok_or_else(|| anyhow!("A hold belongs to another blob"))?;
                 let reasons = stored.reasons::<R>()?.iter().map(to_value).collect::<Result<_>>()?;
-                shown.push(Value::Array(vec![H::Current::raw_to_value(&holder)?, Value::Array(reasons)]));
+                shown.push(Value::Array(vec![H::raw_to_value(&holder)?, Value::Array(reasons)]));
             }
 
             Ok(Value::Map(vec![
@@ -450,22 +340,17 @@ where
         })
     }
 
-    /// Its holds can't be found under a stale key, so the row is only the manifest it was found by.
-    fn read_stale(&self, stored: &[u8]) -> RowValue {
-        RowValue::of_manifest(stored, |_| ValueRead::Corrupt(NOT_CURRENT.to_owned()))
-    }
-
     fn encode(&self, _: &Value<'_>) -> Result<Vec<u8>> {
         not_writable("Held blob")
     }
 }
 
-/// Opens a blob space's blobs by their full stored key, for downloads and deletes.
+/// Opens a blob space's blobs by their full key, for downloads and deletes.
 pub(crate) trait BlobSource: Send + Sync {
     /// `variant` indexes a held blob space's variants, and is `None` for a plain blob space.
     fn reader(&self, snapshot: &Snapshot, stored_key: &[u8], variant: Option<usize>) -> Result<Option<LargeBlobReader>>;
-    /// The handle the app got for a held blob space's variant, which `blob_meta` is given.
-    fn handle(&self, variant: usize) -> Option<Variant>;
+    /// The held blob space's variant at `index`, which `blob_meta` is given.
+    fn variant(&self, index: usize) -> Option<Variant>;
     /// Removes the blob under `stored_key` in `tx`. Only plain blob spaces allow it, since held
     /// blobs go when the app releases their last hold.
     fn remove(&self, _tx: &mut OptimisticWriteTx, _stored_key: &[u8]) -> Result<()> {
@@ -478,11 +363,7 @@ pub(crate) trait BlobSource: Send + Sync {
     }
 }
 
-impl<K> BlobSource for LargeBlobSpace<K>
-where
-    K: Migrateable + 'static,
-    K::Current: KeySource<K::Current>,
-{
+impl<K: KeySource<K> + 'static> BlobSource for LargeBlobSpace<K> {
     fn reader(&self, snapshot: &Snapshot, stored_key: &[u8], variant: Option<usize>) -> Result<Option<LargeBlobReader>> {
         match variant {
             None => self.reader_at(snapshot, stored_key),
@@ -490,16 +371,16 @@ where
         }
     }
 
-    fn handle(&self, _: usize) -> Option<Variant> {
+    fn variant(&self, _: usize) -> Option<Variant> {
         None
     }
 
     /// A manifest that doesn't decode can't name its chunks, so only the manifest goes, and its
     /// chunks stay behind as dead weight.
     fn remove(&self, tx: &mut OptimisticWriteTx, stored_key: &[u8]) -> Result<()> {
-        let manifest = tx.get(self.manifests(), stored_key)?;
+        let manifest = self.manifests().get(&*tx, stored_key)?;
         if manifest.is_some_and(|raw| BlobManifest::decode(&raw).is_err()) {
-            tx.remove(self.manifests(), stored_key);
+            self.manifests().remove(tx, stored_key);
         } else {
             self.remove_at(tx, stored_key)?;
         }
@@ -507,15 +388,7 @@ where
     }
 }
 
-impl<K, H, R> BlobSource for HeldBlobSpace<K, H, R>
-where
-    K: Migrateable + 'static,
-    K::Current: OverseerKey,
-    H: Migrateable + 'static,
-    H::Current: OverseerKey,
-    R: Migrateable + 'static,
-    R::Current: HoldReason,
-{
+impl<K: OverseerKey, H: OverseerKey, R: HoldReason + 'static> BlobSource for HeldBlobSpace<K, H, R> {
     fn reader(&self, snapshot: &Snapshot, stored_key: &[u8], variant: Option<usize>) -> Result<Option<LargeBlobReader>> {
         let space = variant
             .and_then(|index| self.variant_spaces().nth(index))
@@ -523,17 +396,13 @@ where
         space.1.reader_at(snapshot, stored_key)
     }
 
-    fn handle(&self, variant: usize) -> Option<Variant> {
-        self.variant_handle(variant)
+    fn variant(&self, index: usize) -> Option<Variant> {
+        self.variant_spaces().nth(index).map(|(variant, _)| variant)
     }
 
     fn holds_anything(&self, tx: &OptimisticWriteTx, holder: &[u8]) -> Result<bool> {
         self.has_holds(tx, holder)
     }
-}
-
-fn names(keyspaces: &[&OptimisticTxKeyspace]) -> Vec<String> {
-    keyspaces.iter().map(|keyspace| keyspace_name(keyspace).to_owned()).collect()
 }
 
 fn key_types<K: OverseerKey>() -> SpaceTypes {
@@ -562,19 +431,16 @@ fn store_types<K: OverseerKey, V: OverseerStoreValue<M>, M>() -> SpaceTypes {
 impl Registration {
     fn new<K: OverseerKey, V: Values>(
         kind: SpaceKind,
-        layout: PrefixLayout,
-        keyspaces: Vec<String>,
-        rows: Vec<OptimisticTxKeyspace>,
+        parts: Vec<RawSpace>,
+        rows: Vec<RawSpace>,
         values: V,
         types: SpaceTypes,
     ) -> Self {
         Self {
             kind,
-            layout,
-            keyspaces,
+            parts,
             rows,
             codec: Arc::new(Codec::<K, V> {
-                layout,
                 values,
                 _key: PhantomData,
             }),
@@ -583,137 +449,60 @@ impl Registration {
         }
     }
 
-    /// A space whose rows are the entries of its one keyspace.
-    fn single<K: OverseerKey, V: Values>(
-        kind: SpaceKind,
-        layout: PrefixLayout,
-        keyspace: &OptimisticTxKeyspace,
-        values: V,
-        types: SpaceTypes,
-    ) -> Self {
-        Self::new::<K, _>(kind, layout, names(&[keyspace]), vec![keyspace.clone()], values, types)
+    /// A space of one part, whose rows are its own
+    fn single<K: OverseerKey, V: Values>(kind: SpaceKind, raw: &RawSpace, values: V, types: SpaceTypes) -> Self {
+        Self::new::<K, _>(kind, vec![raw.clone()], vec![raw.clone()], values, types)
     }
 
-    pub(crate) fn rkyv<K: OverseerKey, V: OverseerValue + RkyvValue>(keyspace: &OptimisticTxKeyspace) -> Self {
-        Self::single::<K, _>(SpaceKind::Rkyv, PrefixLayout::None, keyspace, RkyvValues::<V>(PhantomData), row_types::<K, V>())
+    pub(crate) fn rkyv<K: OverseerKey, V: OverseerValue + RkyvValue>(raw: &RawSpace) -> Self {
+        Self::single::<K, _>(SpaceKind::Rkyv, raw, RkyvValues::<V>(PhantomData), row_types::<K, V>())
     }
 
-    pub(crate) fn versioned_rkyv<K, V>(keyspace: &OptimisticTxKeyspace) -> Self
-    where
-        K: Migrateable,
-        K::Current: OverseerKey,
-        V: Migrateable,
-        V::Current: OverseerValue + RkyvValue,
-    {
-        Self::single::<K::Current, _>(
-            SpaceKind::VersionedRkyv,
-            PrefixLayout::versioned::<K, V>(),
-            keyspace,
-            RkyvValues::<V::Current>(PhantomData),
-            row_types::<K::Current, V::Current>(),
-        )
+    pub(crate) fn store<K: OverseerKey, V: OverseerStoreValue<M>, M: 'static>(raw: &RawSpace) -> Self {
+        Self::single::<K, _>(SpaceKind::Store, raw, StoreValues::<V, M>(PhantomData), store_types::<K, V, M>())
     }
 
-    pub(crate) fn store<K: OverseerKey, V: OverseerStoreValue<M>, M: 'static>(keyspace: &OptimisticTxKeyspace) -> Self {
-        Self::single::<K, _>(
-            SpaceKind::Store,
-            PrefixLayout::None,
-            keyspace,
-            StoreValues::<V, M>(PhantomData),
-            store_types::<K, V, M>(),
-        )
-    }
-
-    pub(crate) fn versioned_store<K, V, M: 'static>(keyspace: &OptimisticTxKeyspace) -> Self
-    where
-        K: Migrateable,
-        K::Current: OverseerKey,
-        V: Migrateable,
-        V::Current: OverseerStoreValue<M>,
-    {
-        Self::single::<K::Current, _>(
-            SpaceKind::VersionedStore,
-            PrefixLayout::versioned::<K, V>(),
-            keyspace,
-            StoreValues::<V::Current, M>(PhantomData),
-            store_types::<K::Current, V::Current, M>(),
-        )
-    }
-
-    pub(crate) fn alias<K: OverseerKey, V: OverseerKey>(keyspace: &OptimisticTxKeyspace) -> Self {
-        let values = AliasValues::<V> {
-            versions: None,
-            _value: PhantomData,
-        };
-        Self::single::<K, _>(SpaceKind::Alias, PrefixLayout::None, keyspace, values, row_types::<K, V>())
-    }
-
-    pub(crate) fn versioned_alias<K, V>(keyspace: &OptimisticTxKeyspace) -> Self
-    where
-        K: Migrateable,
-        K::Current: OverseerKey,
-        V: Migrateable,
-        V::Current: OverseerKey,
-    {
-        let values = AliasValues::<V::Current> {
-            versions: Some([K::CURRENT_VERSION, V::CURRENT_VERSION]),
-            _value: PhantomData,
-        };
-        Self::single::<K::Current, _>(
-            SpaceKind::VersionedAlias,
-            PrefixLayout::versioned::<K, V>(),
-            keyspace,
-            values,
-            row_types::<K::Current, V::Current>(),
-        )
+    pub(crate) fn alias<K: OverseerKey, V: OverseerKey>(raw: &RawSpace) -> Self {
+        Self::single::<K, _>(SpaceKind::Alias, raw, AliasValues::<V>(PhantomData), row_types::<K, V>())
     }
 
     /// A blob space's rows are its manifests.
-    pub(crate) fn blob<K>(space: &LargeBlobSpace<K>) -> Self
-    where
-        K: Migrateable + 'static,
-        K::Current: OverseerKey,
-    {
-        let keyspaces = space.keyspaces();
+    pub(crate) fn blob<K: OverseerKey>(space: &LargeBlobSpace<K>) -> Self {
         Self {
             blobs: Some(Arc::new(space.clone())),
-            ..Self::new::<K::Current, _>(
+            ..Self::new::<K, _>(
                 SpaceKind::Blob,
-                PrefixLayout::key_versioned::<K>(),
-                names(&keyspaces),
+                space.parts().into_iter().cloned().collect(),
                 vec![space.manifests().clone()],
                 BlobValues,
-                key_types::<K::Current>(),
+                key_types::<K>(),
             )
         }
     }
 
-    /// `keyspaces` start with the holds and the holder index, then every variant's own keyspaces.
-    /// A held blob's rows are the keys any variant has a manifest under.
-    pub(crate) fn held_blob<K, H, R>(space: &HeldBlobSpace<K, H, R>, keyspaces: Vec<String>) -> Self
+    /// `parts` start with the holds and the holder index, then every variant's own parts. A held blob's
+    /// rows are the keys any variant has a manifest under.
+    pub(crate) fn held_blob<K, H, R>(space: &HeldBlobSpace<K, H, R>, parts: Vec<RawSpace>) -> Self
     where
-        K: Migrateable + 'static,
-        K::Current: OverseerKey,
-        H: Migrateable + 'static,
-        H::Current: OverseerKey,
-        R: Migrateable + 'static,
-        R::Current: HoldReason + OverseerValue,
+        K: OverseerKey,
+        H: OverseerKey,
+        R: HoldReason + OverseerValue,
     {
         let kind = SpaceKind::HeldBlob {
-            variants: space.variant_spaces().map(|(name, _)| name.to_owned()).collect(),
+            variants: space.variant_spaces().map(|(variant, _)| variant.name().to_owned()).collect(),
         };
         let rows = space.variant_spaces().map(|(_, variant)| variant.manifests().clone()).collect();
         let types = SpaceTypes {
-            holder: Some(TypeSlot::of::<H::Current>()),
-            reason: Some(TypeSlot::of::<R::Current>()),
-            ..key_types::<K::Current>()
+            holder: Some(TypeSlot::of::<H>()),
+            reason: Some(TypeSlot::of::<R>()),
+            ..key_types::<K>()
         };
         let values = HeldValues {
             space: space.clone(),
         };
         Self {
             blobs: Some(Arc::new(space.clone())),
-            ..Self::new::<K::Current, _>(kind, PrefixLayout::key_versioned::<K>(), keyspaces, rows, values, types)
+            ..Self::new::<K, _>(kind, parts, rows, values, types)
         }
     }
 }

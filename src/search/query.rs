@@ -1,33 +1,29 @@
+//! Search query parsing.
+
 use std::collections::BTreeSet;
 
 use super::tokenizer::tokenize;
 
-/// A parsed search query split into required, optional, and negative clauses.
+/// Search query of required, optional and negative clauses, each a set of lemmas that must all match
 ///
-/// Each clause is a set of lemmas that must *all* be present for the clause to
-/// be satisfied (AND within a clause). A bare word yields a single-lemma clause;
-/// a quoted phrase yields one clause holding every lemma in the phrase.
-///
-/// Required clauses are AND'd: a document must satisfy every one of them. Optional
-/// clauses (`?word` / `?"phrase"`) never gate a match when a required clause
-/// exists — they only add to the score so better matches rank higher. When there
-/// are no required clauses, at least one optional clause must match. A document
-/// satisfying any negative clause is excluded outright.
+/// A document must match every required clause, or one optional clause if there is no required one. Optional clauses
+/// raise the score. A document matching a negative clause is excluded.
 pub struct ParsedQuery {
+    /// Clauses every match satisfies
     pub required: Vec<Vec<String>>,
+    /// Clauses that raise the score
     pub optional: Vec<Vec<String>>,
+    /// Clauses that exclude a document
     pub negative: Vec<Vec<String>>,
 }
 
 impl ParsedQuery {
-    /// Every lemma that should be highlighted in a snippet: the union of all
-    /// required and optional clauses. Negatives are never highlighted.
+    /// Returns the lemmas of every required and optional clause.
     pub fn highlight_lemmas(&self) -> BTreeSet<String> {
         self.required.iter().chain(&self.optional).flatten().cloned().collect()
     }
 
-    /// True when there is nothing to match on: no required and no optional clause.
-    /// A query of only negatives can never select a document.
+    /// Returns `true` if the query has no required or optional clause, and matches nothing.
     pub fn is_empty(&self) -> bool {
         self.required.is_empty() && self.optional.is_empty()
     }
@@ -40,11 +36,9 @@ enum Kind {
     Negative,
 }
 
-/// Parses `query` into clauses. Unquoted runs become one clause per word; a
-/// `"quoted phrase"` becomes a single clause whose lemmas are AND'd. A single
-/// leading marker selects the clause kind: `-` or `!` negates, `?` makes the clause
-/// optional, anything else is required. Items whose text yields no lemmas (too
-/// short, all punctuation) are dropped.
+/// Parses `query`, dropping lemmas shorter than `min_token_length` bytes.
+///
+/// Each word or `"quoted phrase"` is a clause, negated by a leading `-` or `!` and made optional by a leading `?`.
 pub fn parse_query(query: &str, min_token_length: usize) -> ParsedQuery {
     let mut required = Vec::new();
     let mut optional = Vec::new();

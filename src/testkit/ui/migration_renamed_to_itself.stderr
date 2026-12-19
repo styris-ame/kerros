@@ -1,0 +1,5 @@
+error: `orgs` is renamed to the name it has
+ --> src/testkit/ui/migration_renamed_to_itself.rs:7:5
+  |
+7 |     orgs: Rename<RkyvSpace<u32, String>>,
+  |     ^^^^

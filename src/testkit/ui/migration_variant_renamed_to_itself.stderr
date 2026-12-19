@@ -1,0 +1,5 @@
+error: the variant `blobs` is renamed to the name it has
+ --> src/testkit/ui/migration_variant_renamed_to_itself.rs:6:62
+  |
+6 |     #[migration(variants("originals" = "original", "blobs" = "blobs"))]
+  |                                                              ^^^^^^^

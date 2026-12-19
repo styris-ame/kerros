@@ -6,7 +6,7 @@
 //!
 //!   cargo run --release --example charabia_mem --features search
 
-use fjall_expanded::tokenize;
+use kerros::tokenize;
 
 fn main() {
     let r0 = rss_mb();

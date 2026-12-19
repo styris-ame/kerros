@@ -1,9 +1,4 @@
-//! A browser and row editor for a [`ManagedDatabase`], behind the `overseer` feature.
-//!
-//! Every space registers itself as it opens. The app sets per-space policy with
-//! [`SpaceGroup::overseer`](crate::SpaceGroup::overseer), builds an [`Overseer`] from the open
-//! database, exports its schema for the frontend at bind time, and serves [`router`] behind its own
-//! auth, which inserts a [`Grant`] into each request it lets through.
+//! An HTTP API to browse and edit every space of a [`Database`].
 
 use std::collections::HashSet;
 use std::ops::Deref;
@@ -22,48 +17,52 @@ use axum::routing::{get, post};
 use fjall::OptimisticTxDatabase;
 use zerompk::{FromMessagePack, ToMessagePack};
 
-use crate::managed_database::{Gate, GateEntry, Revocable, Work};
-use crate::{ManagedDatabase, SchemaMapSpace};
+use crate::Database;
+use crate::database::{Gate, GateEntry, Revocable, Work};
 
 mod audit;
 mod blob;
 mod catalog;
+pub(crate) mod check;
 mod codec;
 mod grant;
 mod rows;
 mod schema;
 mod system;
+#[cfg(feature = "testkit")]
+pub mod testkit;
 mod wire;
 
 pub use audit::{AuditAction, AuditEvent, AuditOutcome, AuditRow};
 pub use catalog::{
-    BlobMeta, OverseerEntry, OverseerKey, OverseerSpace, OverseerStoreValue, OverseerValue, SliceStoreValue, TypedStoreValue,
+    BlobMeta, OverseerKey, OverseerSpace, OverseerStoreValue, OverseerValue, SliceStoreValue, SpacePolicy, TypedStoreValue,
 };
-pub(crate) use catalog::{Catalog, CatalogBuilder, HiddenKind, Registration, SpaceId, keyspace_name, sealed::SpaceHandle};
+pub(crate) use catalog::{Catalog, CatalogBuilder, Registration, SpaceId, sealed::SpaceHandle};
 pub use grant::{OverseerAccess as Access, OverseerGrant as Grant, OverseerPrincipal as Principal};
 pub use wire::*;
 
 use audit::{Audit, AuditFn};
 use catalog::SpaceEntry;
 
-/// The file [`Overseer::export_schema`] writes.
+/// File name [`Overseer::export_schema`] writes
 pub const SCHEMA_FILE: &str = "overseer_schema.ts";
 
-/// How much a request may ask of the server.
+/// Request limits
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverseerLimits {
-    /// The most rows a page may ask for
+    /// Maximum rows per page
     pub page_rows: u32,
-    /// A page stops short of this many bytes and hands back a cursor for the rest
+    /// Maximum bytes per page, past which the page ends with a cursor
     pub page_bytes: usize,
-    /// Values longer than this are left out of pages, unless a space sets its own limit
+    /// Maximum value size shown in a page, unless the space's policy sets its own
     pub max_value_bytes: usize,
-    /// Holders listed per held blob row, next to the full count
+    /// Maximum holders listed per held blob row
     pub max_holds: usize,
-    /// The longest value `get` returns with `full`, past which it answers 413
+    /// Maximum value size `get` returns in full
     pub full_value_bytes: usize,
+    /// Maximum request body size
     pub request_bytes: usize,
-    /// How long a download ticket works
+    /// Lifetime of a download ticket
     pub ticket_lifetime: Duration,
 }
 
@@ -81,13 +80,9 @@ impl Default for OverseerLimits {
     }
 }
 
-/// Everything Overseer knows about one database: its spaces with their policy, each alias's target,
-/// and the schema the frontend is compiled against. Built from the database, whose
-/// [`close`](ManagedDatabase::close) stops it too.
+/// HTTP API to browse and edit one [`Database`], served by [`router`]
 ///
-/// The Overseer itself holds none of the database's handles, so the app and the router can keep
-/// it as long as they like. Those live in its [`Live`] part, which requests only reach while
-/// they're counted on the database's closing gate, and which closing the database drops.
+/// Holds no handle to the database once it closes, and answers every request with 503 from then on.
 pub struct Overseer {
     /// The generated schema without its hash line, which is what the hash covers
     schema: String,
@@ -107,12 +102,10 @@ pub(crate) struct Live {
     /// found before it's deleted
     holders: Vec<Vec<usize>>,
     database: OptimisticTxDatabase,
-    /// Records the versions each versioned space has been stored under, for the stale twin check
-    schema_map: SchemaMapSpace,
     /// Every write goes through it, so none can land once the database has closed
     gate: Arc<Gate>,
     audit: Option<AuditFn>,
-    /// Keyspaces with a compaction running, by name
+    /// Storages with a compaction running, by name
     compacting: Mutex<HashSet<String>>,
     /// Keys the download tickets. It's new for every Overseer, so tickets die with it.
     secret: [u8; 32],
@@ -138,7 +131,7 @@ impl Revocable for LiveSlot {
 /// A request counted on the closing gate, with the handles it may use. `live` is declared before
 /// the entry, so it drops first, and the gate never sees the request done while it still holds a
 /// handle. The fields are private and reached through `Deref`, so a closure using it always
-/// captures the whole of it, never just the handles.
+/// captures the whole of it, never only the handles.
 pub(crate) struct Admitted {
     live: Arc<Live>,
     _entry: GateEntry,
@@ -174,9 +167,11 @@ impl Deref for Admitted {
     }
 }
 
-/// Builds an [`Overseer`], from [`Overseer::builder`].
+/// Builder for an [`Overseer`]
 pub struct OverseerBuilder {
-    catalog: Arc<Catalog>,
+    catalog: Catalog,
+    /// Policies set on spaces this database didn't open, which fail the build
+    errors: Vec<String>,
     database: OptimisticTxDatabase,
     gate: Arc<Gate>,
     limits: OverseerLimits,
@@ -184,24 +179,28 @@ pub struct OverseerBuilder {
 }
 
 impl Overseer {
-    /// Starts an Overseer over `database`, which joins the database's closing gate.
-    pub fn builder<T>(database: &ManagedDatabase<T>) -> OverseerBuilder {
+    /// Creates a builder for an Overseer over `database`.
+    pub fn builder<S>(database: &Database<S>) -> OverseerBuilder {
         OverseerBuilder {
-            catalog: database.catalog().clone(),
-            database: (**database).clone(),
+            catalog: (**database.catalog()).clone(),
+            errors: Vec::new(),
+            database: database.fjall().clone(),
             gate: database.gate().clone(),
             limits: OverseerLimits::default(),
             audit: None,
         }
     }
 
-    /// The blake3 hash of the schema, which a frontend compiled against another schema won't match.
+    /// Returns the blake3 hash of the generated schema.
     pub fn schema_hash(&self) -> &str {
         &self.schema_hash
     }
 
-    /// Writes [`SCHEMA_FILE`] into `dir`, exactly the schema this Overseer hashed, and only when its
-    /// content changed.
+    /// Writes the generated schema into `dir` as [`SCHEMA_FILE`], unless it is unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs.
     pub fn export_schema(&self, dir: impl AsRef<Path>) -> Result<()> {
         let dir = dir.as_ref();
         let content = format!("export const schemaHash = \"{}\";\n\n{}", self.schema_hash, self.schema);
@@ -231,43 +230,82 @@ impl Live {
         &self.catalog.spaces[index]
     }
 
-    /// The space a route names, unless it's sealed. Search and system keyspaces aren't spaces, so
-    /// no route reaches them.
+    /// The space a route names. Search spaces have no rows to show, so no route reaches them.
     fn find_space(&self, namespace: &str, name: &str) -> Result<usize, ApiError> {
-        let index = self.catalog.find(namespace, name).ok_or_else(|| {
+        self.catalog.find(namespace, name).ok_or_else(|| {
             ApiError::new(StatusCode::NOT_FOUND, "no_such_space", format!("There's no space '{namespace}/{name}'"))
-        })?;
-        self.ensure_unsealed(index)?;
-        Ok(index)
-    }
-
-    /// A sealed space's rows are never read, written or downloaded.
-    fn ensure_unsealed(&self, index: usize) -> Result<(), ApiError> {
-        if self.space(index).policy.sealed {
-            return Err(ApiError::new(StatusCode::FORBIDDEN, "sealed", "This space is sealed, so its rows can't be shown"));
-        }
-        Ok(())
+        })
     }
 }
 
 impl OverseerBuilder {
+    /// Sets the policy of `space`, which `policy` receives as it stands and returns changed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use kerros::{AliasSpace, Database, DatabaseConfig, RkyvSpace, Schema, SpaceGroup};
+    /// # use kerros::overseer::Overseer;
+    /// #
+    /// # #[derive(SpaceGroup)]
+    /// # struct ContactSpaces {
+    /// #     names: RkyvSpace<u32, String>,
+    /// #     by_name: AliasSpace<String, u32>,
+    /// # }
+    /// #
+    /// # #[derive(Schema)]
+    /// # struct Spaces {
+    /// #     contacts: ContactSpaces,
+    /// # }
+    /// #
+    /// # let folder = tempfile::tempdir()?;
+    /// # let database = Database::<Spaces>::open(DatabaseConfig::new(folder.path()))?;
+    /// let overseer = Overseer::builder(&database)
+    ///     .policy(&database.contacts.by_name, |policy| policy.targets(&database.contacts.names))
+    ///     .build()?;
+    /// #
+    /// # Ok::<_, anyhow::Error>(())
+    /// ```
+    pub fn policy<S: OverseerSpace>(mut self, space: &S, policy: impl FnOnce(SpacePolicy<S>) -> SpacePolicy<S>) -> Self {
+        let part = space.primary_part();
+        match self.catalog.position(part) {
+            Some(index) => {
+                let entry = &mut self.catalog.spaces[index];
+                let current = SpacePolicy {
+                    policy: std::mem::take(&mut entry.policy),
+                    _space: std::marker::PhantomData,
+                };
+                entry.policy = policy(current).policy;
+            }
+            None => self.errors.push(format!("'{}' wasn't opened through this database", part.name())),
+        }
+        self
+    }
+
+    /// Sets the request limits.
     pub fn limits(mut self, limits: OverseerLimits) -> Self {
         self.limits = limits;
         self
     }
 
-    /// Calls `audit` once for every write and maintenance request that passed auth, refused ones
-    /// included, and once more when a background compaction finishes. It runs on a blocking thread once the
-    /// change has committed, so it's also where the app drops any cached copy of a written row.
+    /// Calls `audit` on a blocking thread after every authorized write or maintenance request, refused ones included,
+    /// and after every background compaction.
     pub fn on_audit(mut self, audit: impl Fn(&AuditEvent) + Send + Sync + 'static) -> Self {
         self.audit = Some(Arc::new(audit));
         self
     }
 
-    /// Checks the catalog and generates the schema. Fails on a space id holding a `/`, an alias
-    /// whose target is ambiguous or doesn't share its key type, and two stored types under one name.
+    /// Builds the Overseer and generates its schema.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if a policy names a space of another database, if an alias's target is ambiguous or keyed by
+    /// another type, or if a stored type can't be described, like two types sharing a name.
     pub fn build(self) -> Result<Overseer> {
-        let catalog = self.catalog;
+        if !self.errors.is_empty() {
+            return Err(anyhow!("Overseer policy: {}", self.errors.join("; ")));
+        }
+        let catalog = Arc::new(self.catalog);
         for entry in &catalog.spaces {
             entry.id.validate()?;
         }
@@ -277,15 +315,12 @@ impl OverseerBuilder {
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|error| anyhow!("Overseer couldn't generate its ticket secret: {error}"))?;
 
-        let schema_map = SchemaMapSpace::open(&self.database)?;
-
         let holders = holder_spaces(&catalog);
         let live = Arc::new(LiveSlot(Mutex::new(Some(Arc::new(Live {
             catalog,
             targets,
             holders,
             database: self.database,
-            schema_map,
             gate: self.gate.clone(),
             audit: self.audit.clone(),
             compacting: Mutex::default(),
@@ -340,7 +375,7 @@ fn alias_targets(catalog: &Catalog) -> Result<Vec<Option<usize>>> {
                 [] => Ok(None),
                 [target] => Ok(Some(target)),
                 _ => Err(anyhow!(
-                    "Alias '{}' holds `{}` keys, which could point into any of {}. Name one with `group.overseer(&alias).targets(&space)`",
+                    "Alias '{}' holds `{}` keys, which could point into any of {}. Name one with `.policy(&alias, |p| p.targets(&space))`",
                     alias.id,
                     value.name,
                     candidates.iter().map(|&other| format!("'{}'", spaces[other].id)).collect::<Vec<_>>().join(", ")
@@ -368,13 +403,10 @@ fn holder_spaces(catalog: &Catalog) -> Vec<Vec<usize>> {
 /// Gives the router the current [`Overseer`], called at the start of every request.
 type Provider = Arc<dyn Fn() -> Result<Arc<Overseer>> + Send + Sync>;
 
-/// Overseer's routes, for the app to nest behind middleware that inserts a [`Grant`] into each
-/// request it lets through. `provider` returns the current Overseer, and an error from it answers
-/// 503, as does a database that's closing.
+/// Creates Overseer's routes, which answer with the Overseer `provider` returns, or with 503 on an error.
 ///
-/// Every space operation is a POST with an `application/msgpack` body, which a cross-origin page
-/// can only send after a CORS preflight. So keep these routes out of any CORS layer that allows
-/// credentials for other origins, sibling subdomains included.
+/// Every request needs a [`Grant`] inserted by the app's middleware. The routes must stay out of any CORS layer that
+/// allows credentials for other origins, sibling subdomains included.
 pub fn router<P>(provider: P) -> Router
 where
     P: Fn() -> Result<Arc<Overseer>> + Clone + Send + Sync + 'static,
@@ -454,8 +486,8 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, "read_only_space", reason)
     }
 
-    pub(crate) fn no_such_keyspace(name: &str) -> Self {
-        Self::new(StatusCode::NOT_FOUND, "no_such_keyspace", format!("There's no keyspace '{name}'"))
+    pub(crate) fn no_such_storage(name: &str) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "no_such_storage", format!("There's no storage '{name}'"))
     }
 
     pub(crate) fn exists(row: OverseerRow) -> Self {
@@ -468,15 +500,8 @@ impl ApiError {
     }
 
     pub(crate) fn not_replaceable(row: OverseerRow) -> Self {
-        let message = "A row under old versions or with an undecodable key can only be deleted";
+        let message = "A row with an undecodable key can only be deleted";
         Self::new(StatusCode::CONFLICT, "not_replaceable", message).with_row(row)
-    }
-
-    /// `row` has the same key under older versions, and would be migrated over the edit on the
-    /// next open.
-    pub(crate) fn stale_twin(row: OverseerRow) -> Self {
-        let message = "The same key is stored under older versions too, which would undo this edit when the database next opens. Delete that row first";
-        Self::new(StatusCode::CONFLICT, "stale_twin", message).with_row(row)
     }
 
     pub(crate) fn tx_conflict() -> Self {
@@ -489,8 +514,8 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "holds_blobs", message)
     }
 
-    pub(crate) fn busy(keyspace: &str) -> Self {
-        Self::new(StatusCode::CONFLICT, "busy", format!("A compaction is already running on '{keyspace}'"))
+    pub(crate) fn busy(storage: &str) -> Self {
+        Self::new(StatusCode::CONFLICT, "busy", format!("A compaction is already running on '{storage}'"))
     }
 
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
@@ -583,7 +608,7 @@ fn current(provider: &Provider) -> Result<Arc<Overseer>, ApiError> {
 /// The request's grant, which must allow at least `access` when that's given.
 fn authorize(grant: Option<Extension<Grant>>, access: Option<Access>) -> Result<Grant, ApiError> {
     let Some(Extension(grant)) = grant else {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated", "Sign in to use Overseer"));
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated", "The app didn't let this request into Overseer"));
     };
     if let Some(access) = access
         && grant.access < access
@@ -613,7 +638,7 @@ where
     respond(result.await)
 }
 
-/// Runs a space operation on a blocking thread: finds the space, refuses sealed ones, and hands
+/// Runs a space operation on a blocking thread: finds the space, and hands
 /// `work` the msgpack body to [`decode`]. The body is read before the request is admitted, so a
 /// slow client never holds up closing the database.
 async fn space_call<Res>(
@@ -738,4 +763,113 @@ async fn read_body(request: Request, limit: usize) -> Result<Bytes, ApiError> {
 /// Runs storage work on a blocking thread.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, ApiError> + Send + 'static) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(work).await?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use fjall::Slice;
+
+    use super::*;
+    use crate::database::{StageSpace, open_test};
+    use crate::prelude::*;
+    use crate::{AliasSpace, DatabaseConfig, NoTx, Placement, StoreSpace};
+
+    type Notes = StoreSpace<u32, Slice>;
+
+    fn open<T>(dir: &Path, stage: impl Fn(&mut crate::database::SpaceGroup) -> Result<T>) -> Result<Database<T>> {
+        open_test(DatabaseConfig::new(dir), stage)
+    }
+
+    fn live(overseer: &Overseer) -> Result<Admitted> {
+        overseer.admit().map_err(|error| anyhow!("{}", error.message))
+    }
+
+    /// Why Overseer won't write `test/{name}`, if it won't
+    fn read_only(overseer: &Overseer, name: &str) -> Result<Option<String>> {
+        let live = live(overseer)?;
+        let index = live.catalog.find("test", name).expect("the space is in the catalog");
+        Ok(live.space(index).read_only().map(str::to_owned))
+    }
+
+    /// Inserts the row `number` into `test/{name}` through Overseer, or says why it's refused
+    fn insert(overseer: &Overseer, name: &str, number: u32) -> Result<Result<(), &'static str>> {
+        let live = live(overseer)?;
+        let index = live.catalog.find("test", name).expect("the space is in the catalog");
+        let request = OverseerInsertRequest {
+            key: Data(catalog::to_value(&number)?),
+            value: Data(catalog::to_value(&Bytes::from_static(b"row"))?),
+        };
+        let principal = Principal {
+            id: "test".to_owned(),
+            label: "test".to_owned(),
+        };
+        let mut event = AuditEvent::new(principal, AuditAction::Insert, None);
+        Ok(live.insert(index, &request, &mut event).map(drop).map_err(|error| error.code))
+    }
+
+    #[test]
+    fn a_derived_space_is_only_written_through_overseer_when_its_policy_says_so() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path(), |group| {
+            let index = group.stage::<Notes, _>("index", Placement::Shared, Some("IndexV1"))?;
+            let nightly = group.stage::<Notes, _>("nightly", Placement::Shared, Some("IndexV1"))?;
+            let edited = group.stage::<Notes, _>("edited", Placement::Shared, Some("IndexV1"))?;
+            Ok((index, nightly, edited, Notes::stage(group, "notes", Placement::Shared)?))
+        })?;
+        let overseer = Overseer::builder(&db)
+            .policy(&db.0, |policy| policy.max_value_bytes(64))
+            .policy(&db.1, |policy| policy.read_only("rebuilt every night"))
+            .policy(&db.2, SpacePolicy::writable)
+            .build()?;
+        assert_eq!(read_only(&overseer, "index")?.as_deref(), Some("rebuilt by IndexV1"), "another policy keeps it");
+        assert_eq!(read_only(&overseer, "nightly")?.as_deref(), Some("rebuilt every night"));
+        assert_eq!(read_only(&overseer, "edited")?, None);
+        assert_eq!(read_only(&overseer, "notes")?, None);
+        // The schema names the derivation whatever the policy says
+        let derived_by = overseer.schema.matches(r#""derivedBy": "IndexV1""#).count();
+        assert_eq!((derived_by, overseer.schema.matches(r#""derivedBy": null"#).count()), (3, 1), "{}", overseer.schema);
+
+        for refused in ["index", "nightly"] {
+            assert_eq!(insert(&overseer, refused, 1)?, Err("read_only_space"), "{refused}");
+        }
+        assert_eq!(insert(&overseer, "edited", 1)?, Ok(()));
+        assert_eq!(insert(&overseer, "notes", 1)?, Ok(()));
+        assert_eq!((db.0.len(&NoTx)?, db.1.len(&NoTx)?, db.2.len(&NoTx)?), (0, 0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_policy_only_takes_a_space_of_the_database_the_builder_started_from() -> Result<()> {
+        let (dir, other_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let notes = |dir: &Path| open(dir, |group| Notes::stage(group, "notes", Placement::Shared));
+        let (db, other) = (notes(dir.path())?, notes(other_dir.path())?);
+        // Both live at id 0 in `shared`, so only the open that staged them tells them apart
+        let built = Overseer::builder(&db).policy(&*other, |policy| policy.max_value_bytes(10)).build();
+        let error = built.err().expect("the build fails");
+        assert_eq!(error.to_string(), "Overseer policy: 'test/notes' wasn't opened through this database");
+
+        let overseer = Overseer::builder(&db).policy(&*db, |policy| policy.max_value_bytes(10)).build()?;
+        assert_eq!(live(&overseer)?.space(0).policy.max_value_bytes, Some(10));
+        Ok(())
+    }
+
+    #[test]
+    fn an_alias_points_into_the_space_its_policy_names() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path(), |group| {
+            let (first, second) =
+                (Notes::stage(group, "first", Placement::Shared)?, Notes::stage(group, "second", Placement::Shared)?);
+            Ok((first, second, AliasSpace::<String, u32>::stage(group, "names", Placement::Shared)?))
+        })?;
+        let ambiguous = Overseer::builder(&db).build().err().expect("the target is ambiguous").to_string();
+        assert!(ambiguous.contains("could point into any of 'test/first', 'test/second'"), "{ambiguous}");
+
+        let overseer = Overseer::builder(&db).policy(&db.2, |policy| policy.targets(&db.1)).build()?;
+        let live = live(&overseer)?;
+        let index = |name: &str| live.catalog.find("test", name);
+        assert_eq!(live.targets[index("names").expect("the alias is in the catalog")], index("second"));
+        Ok(())
+    }
 }

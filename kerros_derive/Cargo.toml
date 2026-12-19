@@ -1,0 +1,23 @@
+[package]
+name = "kerros_derive"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2.0", features = ["derive", "parsing", "printing", "visit-mut"] }
+quote = "1.0"
+proc-macro2 = "1.0"
+proc-macro-crate = "3.5"
+# The lock protocol migrateable's own derives use, which a migration takes part in
+migrateable_lock = { git = "https://github.com/styris-ame/migrateable-rs" }
+
+# The doc examples use the derives through kerros
+[dev-dependencies]
+kerros = { path = ".." }
+migrateable = { git = "https://github.com/styris-ame/migrateable-rs" }
+tempfile = "3"
+anyhow = "1"

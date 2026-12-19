@@ -1,0 +1,5 @@
+error: a full space name is `group/name`, neither of which can be empty or hold a '/' or a '.'
+ --> src/testkit/ui/migration_short_space.rs:6:25
+  |
+6 |     #[migration(space = "messages")]
+  |                         ^^^^^^^^^^

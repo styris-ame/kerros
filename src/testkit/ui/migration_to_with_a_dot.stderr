@@ -1,0 +1,5 @@
+error: a space name can't be empty or hold a '.'
+ --> src/testkit/ui/migration_to_with_a_dot.rs:6:22
+  |
+6 |     #[migration(to = "orgs.old")]
+  |                      ^^^^^^^^^^

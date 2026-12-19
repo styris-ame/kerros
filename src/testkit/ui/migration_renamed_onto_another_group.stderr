@@ -1,0 +1,5 @@
+error: `orgs` is renamed to `email/archive`, which `archive` names too
+ --> src/testkit/ui/migration_renamed_onto_another_group.rs:9:5
+  |
+9 |     orgs: Rename<RkyvSpace<u32, String>>,
+  |     ^^^^

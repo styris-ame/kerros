@@ -1,0 +1,5 @@
+error: only a `Rename` takes `to`
+ --> src/testkit/ui/migration_to_on_change.rs:6:34
+  |
+6 |     #[migration(via = From, to = "tallies")]
+  |                                  ^^^^^^^^^

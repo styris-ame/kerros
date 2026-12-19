@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `AddTags` adds `contacts/tags`, but it already exists at that point, since migration `DropNotes` leaves it there
+  --> src/testkit/ui/history_read_then_added.rs:31:35
+   |
+31 | #[schema(migrations = [DropNotes, AddTags])]
+   |                                   ^^^^^^^ evaluation of `_::_` failed here

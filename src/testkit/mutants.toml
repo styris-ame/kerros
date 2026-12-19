@@ -1,0 +1,9 @@
+# cargo-mutants settings for `mise run testkit <suites> --mutants <file>`, which runs it in place, in our own target
+# dir, against the chosen suites.
+features = ["testkit"]
+# Every mutant rebuilds the crate first, so a few times a clean run is plenty for its tests
+timeout_multiplier = 3.0
+
+# Mutants marked as equivalent, each a regex over the mutant's name with a line saying why it changes nothing anyone
+# could see
+exclude_re = []

@@ -1,0 +1,11 @@
+error[E0599]: no method named `insert` found for struct `Frozen<S>` in the current scope
+  --> src/testkit/ui/migration_old_field_written.rs:13:16
+   |
+13 |     old.labels.insert(tx, 1, &"relabelled".to_owned());
+   |                ^^^^^^
+   |
+help: there is a method `iter` with a similar name, but with different arguments
+  --> src/space.rs
+   |
+   |     fn iter(&self, tx: &impl Readable) -> Pairs<Self> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

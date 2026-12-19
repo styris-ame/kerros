@@ -1,0 +1,5 @@
+error: `Nothing` declares no spaces, so it changes nothing
+ --> src/testkit/ui/migration_empty.rs:5:8
+  |
+5 | struct Nothing {}
+  |        ^^^^^^^

@@ -1,15 +1,16 @@
+//! Tokenizers of indexed text and queries.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use charabia::Tokenize;
 use migrateable::derivation_part;
 
+/// Minimum lemma length in bytes of a new search space
 #[derivation_part]
 pub const DEFAULT_MIN_TOKEN_LENGTH: usize = 3;
 
-/// Normalizes `text` into a sorted, de-duplicated set of word lemmas, dropping
-/// any shorter than `min_length` bytes. charabia handles lowercasing, accent
-/// folding, and script-aware word segmentation, so queries match regardless of
-/// case or diacritics.
+/// Returns the distinct lemmas of `text`'s words, ignoring case and accents, dropping any shorter than `min_length`
+/// bytes.
 pub fn tokenize(text: &str, min_length: usize) -> BTreeSet<String> {
     text.tokenize()
         .filter(|token| token.is_word())
@@ -18,8 +19,7 @@ pub fn tokenize(text: &str, min_length: usize) -> BTreeSet<String> {
         .collect()
 }
 
-/// Like [`tokenize`] but keeps each lemma's occurrence count, so the index can
-/// rank documents by term frequency. Counts saturate at `u32::MAX`.
+/// Returns each lemma of `text` like [`tokenize`], with its count, saturating at `u32::MAX`.
 pub fn tokenize_counts(text: &str, min_length: usize) -> BTreeMap<String, u32> {
     let mut counts = BTreeMap::new();
     for token in text.tokenize().filter(|token| token.is_word()) {
@@ -33,13 +33,9 @@ pub fn tokenize_counts(text: &str, min_length: usize) -> BTreeMap<String, u32> {
     counts
 }
 
-/// Like [`tokenize_counts`] but keeps each lemma's ordered positions (0-based
-/// index among the length-passing word tokens), so the index can score in-order
-/// term proximity. Positions per lemma are ascending; kept tokens are numbered
-/// consecutively, so two words written next to each other are one apart.
+/// Returns each lemma of `text` like [`tokenize`], with its ascending positions among the kept words.
 ///
-/// What documents are indexed by, so it's marked for the derivations of crates
-/// storing them to name, along with [`DEFAULT_MIN_TOKEN_LENGTH`].
+/// Documents are indexed by it. A derivation of a search space names it and [`DEFAULT_MIN_TOKEN_LENGTH`] as parts.
 #[derivation_part]
 pub fn tokenize_positions(text: &str, min_length: usize) -> BTreeMap<String, Vec<u32>> {
     let mut positions: BTreeMap<String, Vec<u32>> = BTreeMap::new();
@@ -55,17 +51,17 @@ pub fn tokenize_positions(text: &str, min_length: usize) -> BTreeMap<String, Vec
     positions
 }
 
-/// A word token's normalized lemma alongside its byte span in the source text,
-/// for callers that need to highlight matches in the original string.
+/// Word of a text, with its lemma
 pub struct WordSpan {
+    /// Byte offset of the word's start
     pub byte_start: usize,
+    /// Byte offset of the word's end
     pub byte_end: usize,
+    /// Lemma of the word
     pub lemma: String,
 }
 
-/// Returns every word token with its source byte span and lemma, unfiltered by
-/// length so callers can render surrounding context words. Match against the
-/// length-filtered output of [`tokenize`] to decide which spans to highlight.
+/// Returns every word of `text` with its byte span and lemma, short words included.
 pub fn tokenize_spans(text: &str) -> Vec<WordSpan> {
     text.tokenize()
         .filter(|token| token.is_word())

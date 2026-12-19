@@ -1,0 +1,18 @@
+error[E0277]: `LargeBlobSpace<u32>` has no variants to rename
+ --> src/testkit/ui/migration_variants_without_variants.rs:6:34
+  |
+6 |     #[migration(to = "previews", variants("blobs" = "display"))]
+  |                                  ^^^^^^^^ `variants` names a held blob space's variants
+  |
+  = help: the trait `kerros::__private::HasVariants` is not implemented for `LargeBlobSpace<u32>`
+  = note: only a `HeldBlobSpace` has variants
+help: the trait `kerros::__private::HasVariants` is implemented for `HeldBlobSpace<K, H, R>`
+ --> src/held_blob_space.rs
+  |
+  | impl<K, H, R> crate::migration::HasVariants for HeldBlobSpace<K, H, R> {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `has_variants`
+ --> src/testkit/ui/migration_variants_without_variants.rs:6:34
+  |
+6 |     #[migration(to = "previews", variants("blobs" = "display"))]
+  |                                  ^^^^^^^^ required by this bound in `has_variants`

@@ -1,0 +1,107 @@
+error[E0277]: a migration can't read or build `SearchSpace<u32>`
+ --> src/testkit/ui/migration_search_space_added.rs:6:13
+  |
+6 |     search: Add<SearchSpace<u32>>,
+  |             ^^^^^^^^^^^^^^^^^^^^^ not a space of rows
+  |
+  = help: the trait `BuildSpace` is not implemented for `SearchSpace<u32>`
+  = note: an `RkyvSpace`, `Slot`, `Flag`, `StoreSpace` or `AliasSpace` can be. A blob space can only be renamed or discarded, and a search space only discarded.
+  = help: the following other types implement trait `BuildSpace`:
+            AliasSpace<K, V>
+            Flag
+            RkyvSpace<K, V>
+            Slot<V>
+            StoreSpace<K, V>
+note: required by a bound in `kerros::Add`
+ --> src/migration.rs
+  |
+  | pub struct Add<S: BuildSpace>(PhantomData<fn() -> S>);
+  |                   ^^^^^^^^^^ required by this bound in `Add`
+
+error[E0277]: a migration can't read or build `SearchSpace<u32>`
+ --> src/testkit/ui/migration_search_space_added.rs:3:10
+  |
+3 | #[derive(Migration)]
+  |          ^^^^^^^^^ not a space of rows
+  |
+  = help: the trait `BuildSpace` is not implemented for `SearchSpace<u32>`
+  = note: an `RkyvSpace`, `Slot`, `Flag`, `StoreSpace` or `AliasSpace` can be. A blob space can only be renamed or discarded, and a search space only discarded.
+  = help: the following other types implement trait `BuildSpace`:
+            AliasSpace<K, V>
+            Flag
+            RkyvSpace<K, V>
+            Slot<V>
+            StoreSpace<K, V>
+  = note: this error originates in the derive macro `Migration` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: a migration can't read or build `SearchSpace<u32>`
+ --> src/testkit/ui/migration_search_space_added.rs:6:17
+  |
+6 |     search: Add<SearchSpace<u32>>,
+  |                 ^^^^^^^^^^^^^^^^ not a space of rows
+  |
+  = help: the trait `BuildSpace` is not implemented for `SearchSpace<u32>`
+  = note: an `RkyvSpace`, `Slot`, `Flag`, `StoreSpace` or `AliasSpace` can be. A blob space can only be renamed or discarded, and a search space only discarded.
+  = help: the following other types implement trait `BuildSpace`:
+            AliasSpace<K, V>
+            Flag
+            RkyvSpace<K, V>
+            Slot<V>
+            StoreSpace<K, V>
+note: required by a bound in `kerros::__private::target`
+ --> src/build.rs
+  |
+  | pub fn target<'a, T>(space: &'static str, build: Build<'a, T::Key, T::Owned>) -> Target<'a>
+  | where
+  |     T: BuildSpace<Key: 'a, Owned: 'a>,
+  |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `target`
+
+error[E0277]: the trait bound `SearchSpace<u32>: ReadSpace` is not satisfied
+ --> src/testkit/ui/migration_search_space_added.rs:3:10
+  |
+3 | #[derive(Migration)]
+  |          ^^^^^^^^^ the trait `ReadSpace` is not implemented for `SearchSpace<u32>`
+  |
+  = help: the following other types implement trait `ReadSpace`:
+            AliasSpace<K, V>
+            Flag
+            Frozen<S>
+            RkyvSpace<K, V>
+            Slot<V>
+            StoreSpace<K, V>
+  = note: this error originates in the derive macro `Migration` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: a migration can't read or build `SearchSpace<u32>`
+ --> src/testkit/ui/migration_search_space_added.rs:6:13
+  |
+6 |     search: Add<SearchSpace<u32>>,
+  |             ^^^ not a space of rows
+  |
+  = help: the trait `BuildSpace` is not implemented for `SearchSpace<u32>`
+  = note: an `RkyvSpace`, `Slot`, `Flag`, `StoreSpace` or `AliasSpace` can be. A blob space can only be renamed or discarded, and a search space only discarded.
+  = help: the following other types implement trait `BuildSpace`:
+            AliasSpace<K, V>
+            Flag
+            RkyvSpace<K, V>
+            Slot<V>
+            StoreSpace<K, V>
+note: required by a bound in `kerros::Add`
+ --> src/migration.rs
+  |
+  | pub struct Add<S: BuildSpace>(PhantomData<fn() -> S>);
+  |                   ^^^^^^^^^^ required by this bound in `Add`
+
+error[E0277]: a migration can't read or build `SearchSpace<u32>`
+  --> src/testkit/ui/migration_search_space_added.rs:12:13
+   |
+12 |             search: Build::empty(),
+   |             ^^^^^^^^^^^^^^^^^^^^^^ not a space of rows
+   |
+   = help: the trait `BuildSpace` is not implemented for `SearchSpace<u32>`
+   = note: an `RkyvSpace`, `Slot`, `Flag`, `StoreSpace` or `AliasSpace` can be. A blob space can only be renamed or discarded, and a search space only discarded.
+   = help: the following other types implement trait `BuildSpace`:
+             AliasSpace<K, V>
+             Flag
+             RkyvSpace<K, V>
+             Slot<V>
+             StoreSpace<K, V>

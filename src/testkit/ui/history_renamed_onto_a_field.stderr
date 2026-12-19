@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `RenameOntoADroppedSpace`, field `orgs`: it renames `contacts/orgs` to `contacts/organizations`, which field `organizations` names too
+  --> src/testkit/ui/history_renamed_onto_a_field.rs:41:24
+   |
+41 | #[schema(migrations = [RenameOntoADroppedSpace])]
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_::_` failed here

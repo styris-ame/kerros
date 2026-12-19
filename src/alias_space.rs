@@ -1,514 +1,95 @@
+//! Spaces mapping keys to keys of another space.
+
 use std::marker::PhantomData;
-use std::ops::RangeBounds;
 
 use anyhow::Result;
-use fjall::{Slice, UserValue};
+use derive_where::derive_where;
+use fjall::Slice;
+use migrateable::HashedTypeDef;
 
-use crate::ReturnType;
-use crate::store_key::SpaceKey;
-use crate::store_key::SpaceKeyRef;
-use crate::{AliasGuard, key_slice::ToKeySlice};
+use crate::database::{SpaceGroup, StageSpace};
+use crate::migration::{BuildKey, BuildSpace};
+use crate::placement::Placement;
+use crate::space::{AliasCodec, RawSpace, ReadSpace, WriteSpace, sealed};
+use crate::space_type::{SpaceKind, SpaceType};
+use crate::{KeySource, OverseerKey, SpaceKey, SpaceKeyRef};
 
-use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx};
-
-use crate::managed_database::{SpaceGroup, SpaceOptions};
-use crate::{KeySource, OverseerKey, Readable, WriteTxExtensions};
-
-// ── AliasGuard ─────────────────────────────────────────────────────────
-
-// ── AliasSpace struct ──────────────────────────────────────────────────
-
-pub struct AliasSpace<K: KeySource<K>, V: KeySource<V>> {
-    inner: OptimisticTxKeyspace,
-    database: OptimisticTxDatabase,
-    _marker: PhantomData<fn() -> (K, V)>,
+/// Space mapping `K` keys to `V` keys of another space
+#[derive_where(Clone)]
+pub struct AliasSpace<K, V> {
+    raw: RawSpace,
+    _types: PhantomData<fn() -> (K, V)>,
 }
 
-impl<K, V> Clone for AliasSpace<K, V>
+impl<K: HashedTypeDef, V: HashedTypeDef> SpaceType for AliasSpace<K, V> {
+    const KIND: SpaceKind = SpaceKind::Alias;
+    const TYPE_HASHES: &'static [u128] = &[K::TYPE_HASH, V::TYPE_HASH];
+}
+
+impl<K, V> StageSpace for AliasSpace<K, V>
 where
-    K: KeySource<K>,
-    V: KeySource<V>,
+    K: KeySource<K> + HashedTypeDef + OverseerKey,
+    V: KeySource<V> + HashedTypeDef + OverseerKey,
 {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            database: self.database.clone(),
-            _marker: PhantomData,
-        }
+    type Options = Placement;
+
+    fn placement(placement: &Placement) -> Option<Placement> {
+        Some(placement.clone())
     }
-}
 
-#[cfg(feature = "overseer")]
-impl<K: KeySource<K>, V: KeySource<V>> crate::overseer::SpaceHandle for AliasSpace<K, V> {
-    fn primary_keyspace(&self) -> &str {
-        crate::overseer::keyspace_name(&self.inner)
-    }
-}
-
-// ── Constructors ───────────────────────────────────────────────────────
-
-impl<K, V> AliasSpace<K, V>
-where
-    K: KeySource<K> + OverseerKey,
-    V: KeySource<V> + OverseerKey,
-{
-    pub fn open(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self> {
-        let keyspace = group.open_keyspace(group.full_name(&name), options)?;
+    fn stage(group: &mut SpaceGroup, name: &str, placement: Placement) -> Result<Self> {
+        let raw = RawSpace::open::<Self>(group, name, placement)?;
         #[cfg(feature = "overseer")]
-        group.register(&name, crate::overseer::Registration::alias::<K, V>(&keyspace))?;
-        let database = group.database().clone();
+        group.register(name, crate::overseer::Registration::alias::<K, V>(&raw))?;
         Ok(Self {
-            inner: keyspace,
-            database,
-            _marker: PhantomData,
-        })
-    }
-
-    /// Opens the keyspace. An unversioned store has nothing to migrate, so this is
-    /// just [`open`](Self::open) under the name its versioned siblings use, letting
-    /// a whole store be declared with one consistent call.
-    pub fn stage_open(group: &mut SpaceGroup, name: impl AsRef<str>, options: SpaceOptions) -> Result<Self> {
-        Self::open(group, name, options)
-    }
-}
-
-// ── Read methods (Readable + IterExtensions mirrors) ───────────────────
-
-impl<K, V> AliasSpace<K, V>
-where
-    K: KeySource<K>,
-    V: KeySource<V>,
-{
-    // ── Readable mirrors ───────────────────────────────────────────
-
-    pub fn get(&self, tx: &impl Readable, key: impl ToKeySlice<K>) -> Result<Option<SpaceKey<V>>> {
-        match tx.get(&self.inner, key.to_slice())? {
-            Some(v) => Ok(Some(v.into())),
-            None => Ok(None),
-        }
-    }
-
-    pub fn contains_key(&self, tx: &impl Readable, key: impl ToKeySlice<K>) -> fjall::Result<bool> {
-        tx.contains_key(&self.inner, key.to_slice())
-    }
-
-    pub fn iter(&self, tx: &impl Readable) -> impl Iterator<Item = Result<(SpaceKey<K>, SpaceKey<V>)>> {
-        tx.iter(&self.database, &self.inner).map(|guard| {
-            let (key, value) = guard.into_inner()?;
-            Ok((key.into(), value.into()))
-        })
-    }
-
-    pub fn is_empty(&self, tx: &impl Readable) -> fjall::Result<bool> {
-        tx.is_empty(&self.database, &self.inner)
-    }
-
-    pub fn len(&self, tx: &impl Readable) -> fjall::Result<usize> {
-        tx.len(&self.database, &self.inner)
-    }
-
-    pub fn size_of(&self, tx: &impl Readable, key: impl ToKeySlice<K>) -> fjall::Result<Option<u32>> {
-        tx.size_of(&self.database, &self.inner, key.to_slice())
-    }
-
-    pub fn first_key_value(&self, tx: &impl Readable) -> Option<AliasGuard<K, V>> {
-        tx.first_key_value(&self.inner).map(AliasGuard::new)
-    }
-
-    pub fn last_key_value(&self, tx: &impl Readable) -> Option<AliasGuard<K, V>> {
-        tx.last_key_value(&self.inner).map(AliasGuard::new)
-    }
-
-    // ── IterExtensions mirrors ─────────────────────────────────────
-
-    pub fn iter_guarded(&self, tx: &impl Readable) -> impl Iterator<Item = AliasGuard<K, V>> {
-        tx.iter(&self.database, &self.inner).map(|g| AliasGuard::new(g))
-    }
-
-    pub fn iter_keys(&self, tx: &impl Readable) -> impl Iterator<Item = Result<SpaceKey<K>>> {
-        tx.iter(&self.database, &self.inner).map(|guard| Ok(guard.key()?.into()))
-    }
-
-    pub fn iter_values(&self, tx: &impl Readable) -> impl Iterator<Item = Result<SpaceKey<V>>> {
-        tx.iter(&self.database, &self.inner).map(|guard| {
-            let raw = guard.value()?;
-            Ok(raw.into())
-        })
-    }
-
-    pub fn iter_prefixed<P: AsRef<[u8]>>(
-        &self,
-        tx: &impl Readable,
-        prefix: P,
-    ) -> impl Iterator<Item = Result<(SpaceKey<K>, SpaceKey<V>)>> {
-        tx.prefix(&self.database, &self.inner, prefix).map(|guard| {
-            let (key, value) = guard.into_inner()?;
-            Ok((key.into(), value.into()))
-        })
-    }
-
-    pub fn iter_guarded_prefixed<P: AsRef<[u8]>>(&self, tx: &impl Readable, prefix: P) -> impl Iterator<Item = AliasGuard<K, V>> {
-        tx.prefix(&self.database, &self.inner, prefix).map(|g| AliasGuard::new(g))
-    }
-
-    pub fn iter_keys_prefixed<P: AsRef<[u8]>>(&self, tx: &impl Readable, prefix: P) -> impl Iterator<Item = Result<SpaceKey<K>>> {
-        tx.prefix(&self.database, &self.inner, prefix).map(|guard| Ok(guard.key()?.into()))
-    }
-
-    pub fn iter_values_prefixed<P: AsRef<[u8]>>(
-        &self,
-        tx: &impl Readable,
-        prefix: P,
-    ) -> impl Iterator<Item = Result<SpaceKey<V>>> {
-        tx.prefix(&self.database, &self.inner, prefix).map(|guard| {
-            let raw = guard.value()?;
-            Ok(raw.into())
-        })
-    }
-
-    pub fn iter_guarded_rev(&self, tx: &impl Readable) -> impl Iterator<Item = AliasGuard<K, V>> {
-        tx.iter(&self.database, &self.inner).rev().map(|g| AliasGuard::new(g))
-    }
-
-    pub fn iter_keys_rev(&self, tx: &impl Readable) -> impl Iterator<Item = Result<SpaceKey<K>>> {
-        tx.iter(&self.database, &self.inner).rev().map(|guard| Ok(guard.key()?.into()))
-    }
-
-    pub fn iter_values_rev(&self, tx: &impl Readable) -> impl Iterator<Item = Result<SpaceKey<V>>> {
-        tx.iter(&self.database, &self.inner).rev().map(|guard| {
-            let raw = guard.value()?;
-            Ok(raw.into())
-        })
-    }
-
-    pub fn iter_prefixed_rev<P: AsRef<[u8]>>(
-        &self,
-        tx: &impl Readable,
-        prefix: P,
-    ) -> impl Iterator<Item = Result<(SpaceKey<K>, SpaceKey<V>)>> {
-        tx.prefix(&self.database, &self.inner, prefix).rev().map(|guard| {
-            let (key, value) = guard.into_inner()?;
-            Ok((key.into(), value.into()))
-        })
-    }
-
-    pub fn iter_guarded_prefixed_rev<P: AsRef<[u8]>>(
-        &self,
-        tx: &impl Readable,
-        prefix: P,
-    ) -> impl Iterator<Item = AliasGuard<K, V>> {
-        tx.prefix(&self.database, &self.inner, prefix).rev().map(|g| AliasGuard::new(g))
-    }
-
-    pub fn iter_keys_prefixed_rev<P: AsRef<[u8]>>(
-        &self,
-        tx: &impl Readable,
-        prefix: P,
-    ) -> impl Iterator<Item = Result<SpaceKey<K>>> {
-        tx.prefix(&self.database, &self.inner, prefix).rev().map(|guard| Ok(guard.key()?.into()))
-    }
-
-    pub fn iter_values_prefixed_rev<P: AsRef<[u8]>>(
-        &self,
-        tx: &impl Readable,
-        prefix: P,
-    ) -> impl Iterator<Item = Result<SpaceKey<V>>> {
-        tx.prefix(&self.database, &self.inner, prefix).rev().map(|guard| {
-            let raw = guard.value()?;
-            Ok(raw.into())
-        })
-    }
-
-    // ── Range scans ────────────────────────────────────────────────
-
-    pub fn range<RK: AsRef<[u8]>, R: RangeBounds<RK>>(
-        &self,
-        tx: &impl Readable,
-        range: R,
-    ) -> impl Iterator<Item = Result<(SpaceKey<K>, SpaceKey<V>)>> {
-        tx.range(&self.database, &self.inner, range).map(|guard| {
-            let (key, value) = guard.into_inner()?;
-            Ok((key.into(), value.into()))
-        })
-    }
-
-    pub fn range_guarded<RK: AsRef<[u8]>, R: RangeBounds<RK>>(
-        &self,
-        tx: &impl Readable,
-        range: R,
-    ) -> impl Iterator<Item = AliasGuard<K, V>> {
-        tx.range(&self.database, &self.inner, range).map(|g| AliasGuard::new(g))
-    }
-
-    pub fn range_keys<RK: AsRef<[u8]>, R: RangeBounds<RK>>(
-        &self,
-        tx: &impl Readable,
-        range: R,
-    ) -> impl Iterator<Item = Result<SpaceKey<K>>> {
-        tx.range(&self.database, &self.inner, range).map(|guard| Ok(guard.key()?.into()))
-    }
-
-    pub fn range_values<RK: AsRef<[u8]>, R: RangeBounds<RK>>(
-        &self,
-        tx: &impl Readable,
-        range: R,
-    ) -> impl Iterator<Item = Result<SpaceKey<V>>> {
-        tx.range(&self.database, &self.inner, range).map(|guard| {
-            let raw = guard.value()?;
-            Ok(raw.into())
-        })
-    }
-
-    pub fn range_rev<RK: AsRef<[u8]>, R: RangeBounds<RK>>(
-        &self,
-        tx: &impl Readable,
-        range: R,
-    ) -> impl Iterator<Item = Result<(SpaceKey<K>, SpaceKey<V>)>> {
-        tx.range(&self.database, &self.inner, range).rev().map(|guard| {
-            let (key, value) = guard.into_inner()?;
-            Ok((key.into(), value.into()))
-        })
-    }
-
-    pub fn range_guarded_rev<RK: AsRef<[u8]>, R: RangeBounds<RK>>(
-        &self,
-        tx: &impl Readable,
-        range: R,
-    ) -> impl Iterator<Item = AliasGuard<K, V>> {
-        tx.range(&self.database, &self.inner, range).rev().map(|g| AliasGuard::new(g))
-    }
-
-    pub fn range_keys_rev<RK: AsRef<[u8]>, R: RangeBounds<RK>>(
-        &self,
-        tx: &impl Readable,
-        range: R,
-    ) -> impl Iterator<Item = Result<SpaceKey<K>>> {
-        tx.range(&self.database, &self.inner, range).rev().map(|guard| Ok(guard.key()?.into()))
-    }
-
-    pub fn range_values_rev<RK: AsRef<[u8]>, R: RangeBounds<RK>>(
-        &self,
-        tx: &impl Readable,
-        range: R,
-    ) -> impl Iterator<Item = Result<SpaceKey<V>>> {
-        tx.range(&self.database, &self.inner, range).rev().map(|guard| {
-            let raw = guard.value()?;
-            Ok(raw.into())
+            raw,
+            _types: PhantomData,
         })
     }
 }
 
-// ── Write methods ───────────────────────────────────────────
+impl<K, V> sealed::Sealed for AliasSpace<K, V> {}
 
-impl<K, V> AliasSpace<K, V>
+impl<K: KeySource<K>, V: KeySource<V>> ReadSpace for AliasSpace<K, V> {
+    type Key = K;
+    type Value = SpaceKey<V>;
+    type ValueRef<'a> = SpaceKeyRef<'a, V>;
+    type Codec = AliasCodec<V>;
+
+    fn raw(&self) -> &RawSpace {
+        &self.raw
+    }
+
+    fn decode_value(stored: Slice) -> Result<SpaceKey<V>> {
+        Ok(SpaceKey::new(stored))
+    }
+
+    fn decode_ref(stored: &Slice) -> Result<SpaceKeyRef<'_, V>> {
+        Ok(SpaceKeyRef::stored(stored, 0))
+    }
+}
+
+impl<K: KeySource<K>, V: KeySource<V>> WriteSpace for AliasSpace<K, V> {}
+
+impl<K, V> BuildSpace for AliasSpace<K, V>
 where
-    K: KeySource<K>,
-    V: KeySource<V> + ToKeySlice<V>,
+    K: BuildKey + KeySource<K> + HashedTypeDef,
+    V: BuildKey + KeySource<V> + HashedTypeDef,
 {
-    // ── Base write methods ─────────────────────────────────────────
+    type Owned = V;
 
-    pub fn insert(&self, tx: &mut OptimisticWriteTx, key: impl ToKeySlice<K>, value: impl ToKeySlice<V>) -> Result<()> {
-        let raw: Slice = value.to_slice();
-        tx.insert(&self.inner, key.to_slice(), raw);
-        Ok(())
-    }
-
-    pub fn remove(&self, tx: &mut OptimisticWriteTx, key: impl ToKeySlice<K>) {
-        tx.remove(&self.inner, key.to_slice());
-    }
-
-    pub fn take(&self, tx: &mut OptimisticWriteTx, key: impl ToKeySlice<K>) -> Result<Option<SpaceKey<V>>> {
-        match tx.take(&self.inner, key.to_slice())? {
-            Some(raw) => Ok(Some(raw.into())),
-            None => Ok(None),
+    fn frozen(raw: RawSpace) -> Self {
+        Self {
+            raw,
+            _types: PhantomData,
         }
     }
 
-    pub fn update_fetch<F: FnOnce(Option<SpaceKeyRef<V>>) -> Option<V>>(
-        &self,
-        tx: &mut OptimisticWriteTx,
-        key: impl ToKeySlice<K>,
-        f: F,
-    ) -> Result<Option<SpaceKey<V>>> {
-        let result = tx.update_fetch(&self.inner, key.to_slice(), |old: Option<&UserValue>| {
-            let typed_old: Option<SpaceKeyRef<V>> = old.map(|v| v.into());
-
-            f(typed_old).map(|new_val| new_val.to_slice())
-        })?;
-
-        Ok(result.map(|slice| slice.into()))
+    fn owned_value(stored: Slice) -> Result<V> {
+        V::owned_key(&stored)
     }
 
-    pub fn fetch_update<F: FnOnce(Option<SpaceKeyRef<V>>) -> Option<V>>(
-        &self,
-        tx: &mut OptimisticWriteTx,
-        key: impl ToKeySlice<K>,
-        f: F,
-    ) -> Result<Option<SpaceKey<V>>> {
-        let result = tx.fetch_update(&self.inner, key.to_slice(), |old: Option<&UserValue>| {
-            let typed_old: Option<SpaceKeyRef<V>> = old.map(|v| v.into());
-
-            f(typed_old).map(|new_val| new_val.to_slice())
-        })?;
-
-        Ok(result.map(|slice| slice.into()))
-    }
-
-    // ── WriteTxExtensions mirrors ──────────────────────────────────
-
-    pub fn update(
-        &self,
-        tx: &mut OptimisticWriteTx,
-        key: impl ToKeySlice<K>,
-        value: Option<impl ToKeySlice<V>>,
-        return_type: ReturnType,
-    ) -> Result<Option<SpaceKey<V>>> {
-        let raw_value: Option<Slice> = value.map(|v| v.to_slice());
-        let result = tx.update(&self.inner, key.to_slice(), raw_value, return_type)?;
-        Ok(result.map(|slice| slice.into()))
-    }
-
-    pub fn update_with<F>(
-        &self,
-        tx: &mut OptimisticWriteTx,
-        key: impl ToKeySlice<K>,
-        update: F,
-        return_type: ReturnType,
-    ) -> Result<Option<SpaceKey<V>>>
-    where
-        F: FnOnce(SpaceKeyRef<V>) -> Option<V>,
-    {
-        let result = tx.update_with(
-            &self.inner,
-            key.to_slice(),
-            |old_value: &UserValue| -> Option<Slice> {
-                let typed: SpaceKeyRef<V> = old_value.into();
-                update(typed).map(|v| v.to_slice())
-            },
-            return_type,
-        )?;
-        Ok(result.map(|slice| slice.into()))
-    }
-
-    pub fn try_update_with<F>(
-        &self,
-        tx: &mut OptimisticWriteTx,
-        key: impl ToKeySlice<K>,
-        update: F,
-        return_type: ReturnType,
-    ) -> Result<Option<SpaceKey<V>>>
-    where
-        F: FnOnce(SpaceKeyRef<V>) -> Result<Option<V>>,
-    {
-        let result = tx.try_update_with(
-            &self.inner,
-            key.to_slice(),
-            |old_value: &UserValue| -> Result<Option<Slice>> {
-                let typed: SpaceKeyRef<V> = old_value.into();
-                Ok(update(typed)?.map(|v| v.to_slice()))
-            },
-            return_type,
-        )?;
-        Ok(result.map(|slice| slice.into()))
-    }
-
-    pub fn update_or_insert<F>(
-        &self,
-        tx: &mut OptimisticWriteTx,
-        key: impl ToKeySlice<K>,
-        update: F,
-        value: Option<impl ToKeySlice<V>>,
-        return_type: ReturnType,
-    ) -> Result<Option<SpaceKey<V>>>
-    where
-        F: FnOnce(SpaceKeyRef<V>) -> Option<V>,
-    {
-        let raw_fallback: Option<Slice> = value.map(|v| v.to_slice());
-        let result = tx.update_or_insert(
-            &self.inner,
-            key.to_slice(),
-            |old_value: &UserValue| -> Option<Slice> {
-                let typed: SpaceKeyRef<V> = old_value.into();
-                update(typed).map(|v| v.to_slice())
-            },
-            raw_fallback,
-            return_type,
-        )?;
-        Ok(result.map(|slice| slice.into()))
-    }
-
-    pub fn update_or_insert_with<F1, F2>(
-        &self,
-        tx: &mut OptimisticWriteTx,
-        key: impl ToKeySlice<K>,
-        update: F1,
-        insert: F2,
-        return_type: ReturnType,
-    ) -> Result<Option<SpaceKey<V>>>
-    where
-        F1: FnOnce(SpaceKeyRef<V>) -> Option<V>,
-        F2: FnOnce() -> Option<V>,
-    {
-        let result = tx.update_or_insert_with(
-            &self.inner,
-            key.to_slice(),
-            |old_value: &UserValue| -> Option<Slice> {
-                let typed: SpaceKeyRef<V> = old_value.into();
-                update(typed).map(|v| v.to_slice())
-            },
-            || -> Option<Slice> { insert().map(|v| v.to_slice()) },
-            return_type,
-        )?;
-        Ok(result.map(|slice| slice.into()))
-    }
-
-    pub fn try_update_or_insert<F>(
-        &self,
-        tx: &mut OptimisticWriteTx,
-        key: impl ToKeySlice<K>,
-        update: F,
-        value: Option<impl ToKeySlice<V>>,
-        return_type: ReturnType,
-    ) -> Result<Option<SpaceKey<V>>>
-    where
-        F: FnOnce(SpaceKeyRef<V>) -> Result<Option<V>>,
-    {
-        let raw_fallback: Option<Slice> = value.map(|v| v.to_slice());
-        let result = tx.try_update_or_insert(
-            &self.inner,
-            key.to_slice(),
-            |old_value: &UserValue| -> Result<Option<Slice>> {
-                let typed: SpaceKeyRef<V> = old_value.into();
-                Ok(update(typed)?.map(|v| v.to_slice()))
-            },
-            raw_fallback,
-            return_type,
-        )?;
-        Ok(result.map(|slice| slice.into()))
-    }
-
-    pub fn try_update_or_insert_with<F1, F2>(
-        &self,
-        tx: &mut OptimisticWriteTx,
-        key: impl ToKeySlice<K>,
-        update: F1,
-        insert: F2,
-        return_type: ReturnType,
-    ) -> Result<Option<SpaceKey<V>>>
-    where
-        F1: FnOnce(SpaceKeyRef<V>) -> Result<Option<V>>,
-        F2: FnOnce() -> Result<Option<V>>,
-    {
-        let result = tx.try_update_or_insert_with(
-            &self.inner,
-            key.to_slice(),
-            |old_value: &UserValue| -> Result<Option<Slice>> {
-                let typed: SpaceKeyRef<V> = old_value.into();
-                Ok(update(typed)?.map(|v| v.to_slice()))
-            },
-            || -> Result<Option<Slice>> { Ok(insert()?.map(|v| v.to_slice())) },
-            return_type,
-        )?;
-        Ok(result.map(|slice| slice.into()))
+    fn stored_value(value: V) -> Result<Slice> {
+        value.stored_key()
     }
 }

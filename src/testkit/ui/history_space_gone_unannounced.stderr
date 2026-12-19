@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `DropLabels`, field `orgs`: `contacts/orgs` is there after it, but the schema doesn't declare it and no later migration removes it
+  --> src/testkit/ui/history_space_gone_unannounced.rs:17:24
+   |
+17 | #[schema(migrations = [DropLabels])]
+   |                        ^^^^^^^^^^ evaluation of `_::_` failed here

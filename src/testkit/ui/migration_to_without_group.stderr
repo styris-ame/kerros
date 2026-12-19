@@ -1,0 +1,5 @@
+error: this names a space in the migration's group, but it has none. Give the full name, `group/name`.
+ --> src/testkit/ui/migration_to_without_group.rs:5:47
+  |
+5 |     #[migration(space = "contacts/orgs", to = "organizations")]
+  |                                               ^^^^^^^^^^^^^^^

@@ -1,0 +1,5 @@
+error: `group` is given twice
+ --> src/testkit/ui/migration_group_twice.rs:5:13
+  |
+5 | #[migration(group = people)]
+  |             ^^^^^^^^^^^^^^

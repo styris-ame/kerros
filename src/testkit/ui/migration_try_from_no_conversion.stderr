@@ -1,0 +1,23 @@
+error[E0277]: the trait bound `u32: std::convert::From<String>` is not satisfied
+ --> src/testkit/ui/migration_try_from_no_conversion.rs:6:23
+  |
+6 |     #[migration(via = TryFrom)]
+  |                       ^^^^^^^ the trait `std::convert::From<String>` is not implemented for `u32`
+  |
+  = help: `u32` implements trait `std::convert::From<T>`:
+            std::convert::From<&rend::u32_be>
+            std::convert::From<&rend::u32_le>
+            std::convert::From<&rend::unaligned::u32_ube>
+            std::convert::From<&rend::unaligned::u32_ule>
+            std::convert::From<Ipv4Addr>
+            std::convert::From<bool>
+            std::convert::From<char>
+            std::convert::From<rend::u32_be>
+            std::convert::From<rend::u32_le>
+            std::convert::From<rend::unaligned::u32_ube>
+            std::convert::From<rend::unaligned::u32_ule>
+            std::convert::From<std::ascii::Char>
+            std::convert::From<u16>
+            std::convert::From<u8>
+  = note: required for `String` to implement `Into<u32>`
+  = note: required for `u32` to implement `std::convert::TryFrom<String>`

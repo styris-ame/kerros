@@ -1,0 +1,5 @@
+error: `variants` renames at least one variant: `variants("old" = "new")`
+ --> src/testkit/ui/migration_variants_empty.rs:6:17
+  |
+6 |     #[migration(variants())]
+  |                 ^^^^^^^^

@@ -1,4 +1,4 @@
-//! Blob downloads: stateless tickets, and the streamed, ranged download a ticket opens.
+//! Stateless download tickets, and the streamed, ranged downloads they open.
 
 use std::fmt::Write as _;
 use std::io;
@@ -15,7 +15,7 @@ use http_range_header::RangeUnsatisfiableError;
 use tokio::sync::mpsc;
 
 use crate::LargeBlobReader;
-use crate::managed_database::{Gate, GateEntry};
+use crate::database::{Gate, GateEntry};
 use crate::overseer::catalog::{BlobMeta, SpaceKind};
 use crate::overseer::{
     Access, ApiError, Grant, Live, OverseerTicket, OverseerTicketRequest, Provider, blocking, current, decode, space_call,
@@ -139,8 +139,6 @@ impl Live {
         }
         let index = usize::try_from(ticket.space).map_err(anyhow::Error::from)?;
         let entry = self.catalog.spaces.get(index).ok_or_else(ApiError::ticket_expired)?;
-        // Tickets are never issued for sealed spaces, and this makes sure one can't be served
-        self.ensure_unsealed(index)?;
         let blobs = entry.space.blobs.as_ref().ok_or_else(ApiError::ticket_expired)?;
         let variant = ticket.variant.map(usize::from);
 
@@ -149,10 +147,8 @@ impl Live {
         if reader.blob_id() != ticket.blob_id {
             return Err(ApiError::ticket_expired());
         }
-        let meta = match (&entry.policy.blob_meta, entry.space.layout.body(&ticket.key)) {
-            (Some(meta), Some(key)) => meta(key, variant.and_then(|variant| blobs.handle(variant)), &snapshot),
-            _ => None,
-        };
+        let named = variant.and_then(|index| blobs.variant(index));
+        let meta = entry.policy.blob_meta.as_ref().and_then(|meta| meta(&ticket.key, named, &snapshot));
         Ok(Download::new(reader, meta, ticket.inline, headers))
     }
 }

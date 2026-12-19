@@ -1,0 +1,5 @@
+error: only a `Change` takes `via`, which converts each of its values
+ --> src/testkit/ui/migration_via_on_read.rs:6:23
+  |
+6 |     #[migration(via = From)]
+  |                       ^^^^

@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: `DropTags` was locked after `$CRATE::archive::DropNotes`, but the list has `$CRATE::contacts::DropNotes` before it. Locked migrations can't be reordered, have migrations inserted before them, or be removed, except from the start of the list.
+  --> src/testkit/ui/history_chain_same_name.rs:42:45
+   |
+42 | #[schema(migrations = [contacts::DropNotes, DropTags, archive::DropNotes])]
+   |                                             ^^^^^^^^ evaluation of `_::_` failed here

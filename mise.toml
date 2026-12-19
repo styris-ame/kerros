@@ -2,32 +2,82 @@ min_version = '2026.9.12'
 
 [tools]
 rust = 'stable'
+# Mutation testing, through `mise run testkit <suites> --mutants <file>`
+'cargo:cargo-mutants' = 'latest'
 
 # ─── Test ─────────────────────────────────────────────────────────────
 
+# Unit tests and doc examples only, kerros's with every feature on, then the runner's on its own. The testkit binary,
+# its suites and benchmarks run through `testkit`, which `--all-features` would otherwise build and run here too.
+# The doc examples run as an app without Overseer builds them, then with every feature on, but for the migrations
+# guide, whose stored types would need Overseer's derives.
 [tasks.test]
 alias = 't'
-description = 'Run tests, including doc examples (optionally pass a filter, e.g.: mise run test my_test)'
+description = 'Run the unit tests and doc examples of kerros and the testkit runner (optionally pass a filter, e.g.: mise run test my_test)'
 env = { RUST_BACKTRACE = '1' }
 usage = 'arg "[filter]" help="Test name filter"'
-run = 'cargo test --workspace{% if usage.filter %} {{ usage.filter }}{% endif %}'
+run = [
+  'cargo test -p kerros -p kerros_derive --all-features --lib{% if usage.filter %} {{ usage.filter }}{% endif %}',
+  'cargo test -p kerros -p kerros_derive --doc{% if usage.filter %} {{ usage.filter }}{% endif %}',
+  'cargo test -p kerros -p kerros_derive --all-features --doc{% if usage.filter %} {{ usage.filter }}{% endif %} -- --skip docs/migrations.md',
+  'cargo test -p testkit-runner{% if usage.filter %} {{ usage.filter }}{% endif %}',
+]
+
+[tasks.'test:doc']
+alias = 'td'
+description = 'Run the doc examples of kerros and its derives (optionally pass a filter)'
+env = { RUST_BACKTRACE = '1' }
+usage = 'arg "[filter]" help="Test name filter"'
+run = [
+  'cargo test -p kerros -p kerros_derive --doc{% if usage.filter %} {{ usage.filter }}{% endif %}',
+  'cargo test -p kerros -p kerros_derive --all-features --doc{% if usage.filter %} {{ usage.filter }}{% endif %} -- --skip docs/migrations.md',
+]
+
+[tasks.testkit]
+alias = 'tk'
+description = 'Run testkit suites, their stress tests (--stress), benchmarks (--bench) or mutation testing of a file (--mutants). Given nothing, lists the suites and flags.'
+env = { RUST_BACKTRACE = '1' }
+usage = 'arg "[args]" var=#true double_dash="preserve" help="Suites, then flags"'
+run = 'cargo run -q -p testkit-runner{% if usage.args %} -- {{ usage.args | join(sep=" ") }}{% endif %}'
 
 # ─── Check ────────────────────────────────────────────────────────────
 
+# Clippy checks everything `cargo check` does, so it's the only one run. kerros is checked twice: as an app builds it,
+# with its default features, then with every feature on, which covers the testkit, its suites and benchmarks. The
+# runner is checked on its own, so its features never unify with kerros's, and each task is skipped while its sources
+# are unchanged.
+[tasks.'check:crate']
+sources = ['Cargo.toml', 'Cargo.lock', 'src/**/*', 'kerros_derive/**/*', 'examples/**/*', '!src/testkit/runner/**', '!kerros_derive/target/**']
+outputs = { auto = true }
+run = [
+  'cargo clippy -p kerros -p kerros_derive --all-targets',
+  'cargo clippy -p kerros -p kerros_derive --all-targets --all-features',
+]
+
+[tasks.'check:runner']
+sources = ['Cargo.lock', 'src/testkit/runner/**/*']
+outputs = { auto = true }
+run = 'cargo clippy -p testkit-runner --all-targets'
+
 [tasks.check]
 alias = 'c'
-description = 'Apply autofixes, then check every crate and target'
-depends = ['fix']
-run = 'cargo check --workspace --all-targets'
+description = 'Check kerros, its derive and the testkit runner with clippy, and that they are formatted'
+depends = ['check:crate', 'check:runner']
+run = 'cargo fmt --all --check'
 
 [tasks.correctness]
 alias = 'clippy'
 description = 'Pedantically check all code'
-run = 'cargo clippy --workspace --all-targets -- -W clippy::pedantic'
+run = [
+  'cargo clippy -p kerros -p kerros_derive --all-targets --all-features -- -W clippy::pedantic',
+  'cargo clippy -p testkit-runner --all-targets -- -W clippy::pedantic',
+]
 
 [tasks.doc]
-description = 'Build the docs and open them'
-run = 'cargo doc --workspace --no-deps --open'
+description = 'Build the docs with every app-facing feature, failing on any warning (optionally pass --open)'
+env = { RUSTDOCFLAGS = '-D warnings' }
+usage = 'flag "--open" help="Open the docs once built"'
+run = 'cargo doc -p kerros -p kerros_derive --no-deps --features kerros/overseer,kerros/search{% if usage.open %} --open{% endif %}'
 
 # ─── Format ───────────────────────────────────────────────────────────
 # fmt only formats. fix applies lint autofixes and then formats, so it's a superset of fmt.
@@ -37,14 +87,22 @@ alias = 'f'
 description = 'Format all code: cargo fmt'
 run = 'cargo fmt --all'
 
+# `clippy --fix` applies the compiler's own fixes too, so there's no `cargo fix`. Split like check.
+[tasks.'fix:crate']
+sources = ['Cargo.toml', 'Cargo.lock', 'src/**/*', 'kerros_derive/**/*', 'examples/**/*', '!src/testkit/runner/**', '!kerros_derive/target/**']
+outputs = { auto = true }
+run = 'cargo clippy -p kerros -p kerros_derive --all-targets --all-features --fix --allow-dirty --allow-no-vcs --allow-staged'
+
+[tasks.'fix:runner']
+sources = ['Cargo.lock', 'src/testkit/runner/**/*']
+outputs = { auto = true }
+run = 'cargo clippy -p testkit-runner --all-targets --fix --allow-dirty --allow-no-vcs --allow-staged'
+
 [tasks.fix]
 alias = 'x'
 description = 'Apply rust compiler and clippy autofixes with every feature on, then cargo fmt'
-run = [
-  'cargo fix --workspace --all-targets --all-features --allow-dirty --allow-no-vcs --allow-staged',
-  'cargo clippy --workspace --all-targets --all-features --fix --allow-dirty --allow-no-vcs --allow-staged',
-  'cargo fmt --all',
-]
+depends = ['fix:crate', 'fix:runner']
+run = 'cargo fmt --all'
 
 # ─── Clean ────────────────────────────────────────────────────────────
 

@@ -1,1 +1,3 @@
 **/target
+# The testkit runner's run folders, and cargo-mutants' reports
+/.tmp

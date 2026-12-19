@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: `AlsoFirst` was locked as the first migration ever written, but the list has `First` before it. Locked migrations can't be reordered, have migrations inserted before them, or be removed, except from the start of the list.
+  --> src/testkit/ui/history_chain_first_ever_not_first.rs:28:31
+   |
+28 | #[schema(migrations = [First, AlsoFirst])]
+   |                               ^^^^^^^^^ evaluation of `_::_` failed here

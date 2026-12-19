@@ -1,0 +1,5 @@
+error: `PinsIntoUsers` removes `contacts/pins`, but builds nothing that could read its rows. Use `Discard`.
+ --> src/testkit/ui/migration_remove_without_builders.rs:9:5
+  |
+9 |     pins: Remove<RkyvSpace<u32, bool>>,
+  |     ^^^^

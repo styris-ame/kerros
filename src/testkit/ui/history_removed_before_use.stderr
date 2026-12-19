@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `DropNotes`, field `labels`: it reads `contacts/labels`, but migration `DropLabels` discarded it before that
+  --> src/testkit/ui/history_removed_before_use.rs:22:36
+   |
+22 | #[schema(migrations = [DropLabels, DropNotes])]
+   |                                    ^^^^^^^^^ evaluation of `_::_` failed here

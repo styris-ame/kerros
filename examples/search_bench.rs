@@ -11,8 +11,17 @@
 
 use std::time::Instant;
 
-use fjall::PersistMode;
-use fjall_expanded::{ManagedDatabaseConfig, SearchSpace, SpaceOptions, open_managed_database};
+use kerros::{Database, DatabaseConfig, PersistMode, Schema, SearchSpace, SpaceGroup};
+
+#[derive(SpaceGroup)]
+struct Books {
+    search: SearchSpace<[u8; 16]>,
+}
+
+#[derive(Schema)]
+struct Spaces {
+    books: Books,
+}
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -29,12 +38,9 @@ fn main() -> anyhow::Result<()> {
     println!("loaded {} documents from {csv_path}; memtable {memtable_mb}MB", docs.len());
 
     let dir = tempfile::tempdir()?;
-    let config = ManagedDatabaseConfig::new(dir.path()).cache_size(16 * 1024 * 1024);
-    let database = open_managed_database(config, |init| {
-        let mut group = init.group("search");
-        SearchSpace::open(&mut group, SpaceOptions::default().max_memtable_size(memtable_mb * 1024 * 1024))
-    })?;
-    let space = database.state();
+    let config = DatabaseConfig::new(dir.path()).cache_size(16 * 1024 * 1024).shared_memtable_size(memtable_mb * 1024 * 1024);
+    let database = Database::<Spaces>::open(config)?;
+    let space = &database.books.search;
 
     let mut total_commits: u64 = 0;
     let started = Instant::now();

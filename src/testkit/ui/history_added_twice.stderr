@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `AddTagsAgain` adds `contacts/tags`, but it already exists at that point, since migration `AddTags` leaves it there
+  --> src/testkit/ui/history_added_twice.rs:37:33
+   |
+37 | #[schema(migrations = [AddTags, AddTagsAgain])]
+   |                                 ^^^^^^^^^^^^ evaluation of `_::_` failed here

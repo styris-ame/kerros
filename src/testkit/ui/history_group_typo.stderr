@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `AddRememberMe`, field `contacts`: `contcts/contacts` is there after it, but the schema doesn't declare it and no later migration removes it
+  --> src/testkit/ui/history_group_typo.rs:18:24
+   |
+18 | #[schema(migrations = [AddRememberMe])]
+   |                        ^^^^^^^^^^^^^ evaluation of `_::_` failed here

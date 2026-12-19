@@ -1,0 +1,10 @@
+[package]
+name = "testkit-runner"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Its own crate, so `mise run testkit` builds in seconds and works even while kerros doesn't compile
+[dependencies]
+clap = { version = "4.6.10", features = ["derive", "env"] }
+ctrlc = "3"

@@ -1,12 +1,19 @@
+# The derive and the testkit runner share the lockfile and target dir. Cargo commands still only touch kerros unless
+# given `-p <member>` or `--workspace`.
+[workspace]
+members = ["kerros_derive", "src/testkit/runner"]
+
 [package]
-name = "fjall_expanded"
+name = "kerros"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
-fjall_expanded_derive = { version = "0.1.0", path = "fjall_expanded_derive", optional = true }
-storekey = { version = "0.11.0", features = ["bytes", "uuid", "derive"] }
+kerros_derive = { version = "0.1.0", path = "kerros_derive", optional = true }
+# Pinned so a change to the key format is always deliberate. Overseer::check_stored_keys proves a bump is safe.
+storekey = { version = "=0.11.0", features = ["bytes", "uuid", "derive"] }
 fjall = { version = "3", default-features = false }
 anyhow = "1"
 rkyv = { version = "0.8", default-features = false, features = ["unaligned"] }
@@ -17,13 +24,14 @@ easy_rkyv = { git = "https://github.com/styris-ame/easy-rkyv", default-features 
 ] }
 bytes = "1"
 
-migrateable = { git = "https://github.com/styris-ame/migrateable-rs", optional = true }
+migrateable = { git = "https://github.com/styris-ame/migrateable-rs" }
 log = "0.4"
 tempfile = "3"
 tar = "0.4"
 zstd = "0.14"
-fs-more = "0.8"
 fs4 = "1.1"
+hex = "0.4"
+derive-where = "1"
 bytesize = "2"
 arc-swap = "1.9.5"
 jiff = "1.1"
@@ -43,15 +51,24 @@ xxhash-rust = { version = "0.8", optional = true, features = ["xxh3"] }
 blake3 = { version = "1.8", optional = true }
 getrandom = { version = "0.4", optional = true }
 http-range-header = { version = "1", optional = true }
+fastrand = { version = "2", optional = true }
+
+# trybuild builds every crate with `--cfg trybuild` for its cases
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(trybuild)"] }
+
+[dev-dependencies]
+divan = "0.1.21"
+trybuild = "1"
 
 [features]
-default = ["derive", "bytes", "migrateable"]
-derive = ["fjall_expanded_derive"]
+default = ["derive", "bytes", "lz4"]
+derive = ["kerros_derive"]
 bytes = ["fjall/bytes_1"]
-migrateable = ["dep:migrateable"]
-search = ["migrateable", "dep:charabia"]
+# fjall's block compression. A store written with it can't be read without it
+lz4 = ["fjall/lz4"]
+search = ["dep:charabia"]
 overseer = [
-  "migrateable",
   "derive",
   "bytes",
   "dep:axum",
@@ -70,6 +87,21 @@ overseer = [
   "dep:getrandom",
   "dep:http-range-header",
 ]
+# The harness, the suites and the benchmarks under src/testkit, run through `mise run testkit`. Never on in a release. It
+# lets `#[locked(…)]` take paths to consts, so its fixtures can be locked without a hash in their source.
+testkit = ["overseer", "search", "migrateable/testkit", "dep:fastrand"]
+
+# One binary each, whose modules are the suites
+[[test]]
+name = "testkit"
+path = "src/testkit/suites/main.rs"
+required-features = ["testkit"]
+
+[[bench]]
+name = "testkit"
+path = "src/testkit/benches/main.rs"
+harness = false
+required-features = ["testkit"]
 
 [[example]]
 name = "charabia_mem"

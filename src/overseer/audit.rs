@@ -1,5 +1,4 @@
-//! What Overseer tells the app after every write and maintenance request that passed auth, and when
-//! a background compaction finishes.
+//! Audit events of Overseer's writes and maintenance.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -51,55 +50,70 @@ pub(crate) fn notify(audit: Option<&AuditFn>, event: &AuditEvent) {
     }
 }
 
+/// Audited request kind
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuditAction {
+    /// Row insert
     Insert,
+    /// Row replace
     Replace,
+    /// Row delete
     Delete,
+    /// Journal flush
     Flush,
+    /// Memtable rotation
     Rotate,
+    /// Major compaction
     Compact,
 }
 
+/// Outcome of an audited request
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuditOutcome {
     /// The row was written, or the maintenance done
     Done,
-    /// A compaction started in the background. It's audited again when it finishes.
+    /// A compaction started in the background, and is audited again when it finishes
     Started,
-    /// Refused or failed with the error the request answered, so its edit never committed. A
-    /// compaction's second event has `internal` here when the compaction itself failed.
+    /// The request was refused or failed, and wrote nothing
     Failed {
+        /// HTTP status of the answer
         status: u16,
+        /// Error code of the answer, `internal` for a failed compaction
         code: String,
+        /// Error message of the answer
         message: String,
     },
 }
 
-/// A row as stored before or after a write: its etag and its stored bytes. For a blob that's its
-/// manifest, with the blob id as the etag.
+/// Row as stored before or after a write
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditRow {
+    /// Etag of the row, the blob id for a blob
     pub etag: [u8; 16],
+    /// Stored value, the manifest for a blob
     pub stored: Slice,
 }
 
-/// One audited request. It's also the app's change notification: once a write is done, any cached
-/// copy of the row under `space` and `key` is stale, and writing it back would undo the edit.
+/// Audited request
+///
+/// After a done write, any cached copy of the row under `space` and `key` is stale.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditEvent {
+    /// Requesting principal
     pub principal: Principal,
+    /// Request kind
     pub action: AuditAction,
-    /// The space a row route named, as `namespace/name`
+    /// Space of a row request, as `namespace/name`
     pub space: Option<String>,
-    /// The keyspace a maintenance route named
-    pub keyspace: Option<String>,
-    /// The row's full stored key, once the request got far enough to know it
+    /// Storage of a maintenance request
+    pub storage: Option<String>,
+    /// Key of the row without the space's id, once known
     pub key: Option<Vec<u8>>,
-    /// The row before a done replace or delete
+    /// Row before a done replace or delete
     pub before: Option<AuditRow>,
-    /// The row after a done insert or replace
+    /// Row after a done insert or replace
     pub after: Option<AuditRow>,
+    /// Outcome of the request
     pub outcome: AuditOutcome,
 }
 
@@ -109,7 +123,7 @@ impl AuditEvent {
             principal,
             action,
             space,
-            keyspace: None,
+            storage: None,
             key: None,
             before: None,
             after: None,

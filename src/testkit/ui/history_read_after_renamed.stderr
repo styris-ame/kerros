@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `OrgRegions`, field `orgs`: it reads `contacts/orgs`, but migration `RenameOrgs` renamed it before that
+  --> src/testkit/ui/history_read_after_renamed.rs:33:36
+   |
+33 | #[schema(migrations = [RenameOrgs, OrgRegions])]
+   |                                    ^^^^^^^^^^ evaluation of `_::_` failed here

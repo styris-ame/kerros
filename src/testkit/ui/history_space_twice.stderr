@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `DropNotesTwice` names `contacts/notes` twice, in fields `notes` and `notes`
+  --> src/testkit/ui/history_space_twice.rs:33:35
+   |
+33 | #[schema(migrations = [DropNotes, DropNotesTwice])]
+   |                                   ^^^^^^^^^^^^^^ evaluation of `_::_` failed here

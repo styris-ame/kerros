@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `RenameOrgs` renames `contacts/orgs` to `contacts/organizations`, but it already exists at that point, since migration `AddOrganizations` leaves it there
+  --> src/testkit/ui/history_renamed_onto_a_space.rs:30:42
+   |
+30 | #[schema(migrations = [AddOrganizations, RenameOrgs])]
+   |                                          ^^^^^^^^^^ evaluation of `_::_` failed here

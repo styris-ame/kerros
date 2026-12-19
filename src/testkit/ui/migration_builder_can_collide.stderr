@@ -1,0 +1,8 @@
+error[E0308]: mismatched types
+  --> src/testkit/ui/migration_builder_can_collide.rs:13:23
+   |
+13 |             by_label: old.labels.rekey(|id, label| Ok((label, id))),
+   |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Build<'_, String, u32>`, found `Pending<'_, String, u32>`
+   |
+   = note: expected struct `Build<'_, String, u32>`
+              found struct `kerros::Pending<'_, String, u32>`

@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: `Third` was locked after `Second`, but the list has `First` before it. Locked migrations can't be reordered, have migrations inserted before them, or be removed, except from the start of the list.
+  --> src/testkit/ui/history_chain_reordered.rs:35:31
+   |
+35 | #[schema(migrations = [First, Third, Second])]
+   |                               ^^^^^ evaluation of `_::_` failed here

@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `FixIndex`, field `index`: `contacts/index` is a derived space, which migrations can't name. Its derivation rebuilds it instead.
+  --> src/testkit/ui/history_derived_space_changed.rs:31:24
+   |
+31 | #[schema(migrations = [FixIndex])]
+   |                        ^^^^^^^^ evaluation of `_::_` failed here

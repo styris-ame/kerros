@@ -1,0 +1,5 @@
+error[E0599]: no method named `remove` found for reference `&Frozen<RkyvSpace<u32, String>>` in the current scope
+ --> src/testkit/ui/migration_frozen_write.rs:5:12
+  |
+5 |     labels.remove(tx, 1);
+  |            ^^^^^^ method not found in `&Frozen<RkyvSpace<u32, String>>`

@@ -1,0 +1,5 @@
+error: `orgs` is renamed to `contacts/organizations`, which `organizations` names too
+ --> src/testkit/ui/migration_renamed_onto_a_field.rs:7:5
+  |
+7 |     orgs: Rename<RkyvSpace<u32, String>>,
+  |     ^^^^

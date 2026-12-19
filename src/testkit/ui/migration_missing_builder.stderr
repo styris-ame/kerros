@@ -1,0 +1,5 @@
+error[E0063]: missing field `flags` in initializer of `SplitTagsNew<'_>`
+  --> src/testkit/ui/migration_missing_builder.rs:13:9
+   |
+13 |         Self::New {
+   |         ^^^^^^^^^ missing `flags`

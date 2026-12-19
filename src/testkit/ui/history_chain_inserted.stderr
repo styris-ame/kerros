@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: `DropTags` was locked after `DropLabels`, but the list has `DropFlags` before it. Locked migrations can't be reordered, have migrations inserted before them, or be removed, except from the start of the list.
+  --> src/testkit/ui/history_chain_inserted.rs:32:47
+   |
+32 | #[schema(migrations = [DropLabels, DropFlags, DropTags])]
+   |                                               ^^^^^^^^ evaluation of `_::_` failed here

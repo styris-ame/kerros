@@ -1,0 +1,5 @@
+error: `notes` and `old_notes` both name `contacts/notes`, but a migration names a space once
+ --> src/testkit/ui/migration_space_twice.rs:8:5
+  |
+8 |     old_notes: Discard<RkyvSpace<u32, String>>,
+  |     ^^^^^^^^^

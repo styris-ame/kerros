@@ -1,0 +1,17 @@
+error[E0277]: `ByHand` implements `MigrationSpaces` by hand
+  --> src/testkit/ui/migration_by_hand.rs:10:26
+   |
+10 | impl MigrationSpaces for ByHand {
+   |                          ^^^^^^ unsatisfied trait bound
+   |
+help: the trait `kerros::__private::DerivedMigration` is not implemented for `ByHand`
+  --> src/testkit/ui/migration_by_hand.rs:4:1
+   |
+ 4 | pub struct ByHand;
+   | ^^^^^^^^^^^^^^^^^
+   = note: derive `Migration` instead, which declares the spaces and gives the builder them from the same fields
+note: required by a bound in `MigrationSpaces`
+  --> src/migration.rs
+   |
+   | pub trait MigrationSpaces: DerivedMigration {
+   |                            ^^^^^^^^^^^^^^^^ required by this bound in `MigrationSpaces`

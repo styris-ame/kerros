@@ -5,7 +5,6 @@ use specta::Types;
 use specta::datatype::{DataType, Field, Fields, NamedDataType, NamedReference, NamedReferenceType, Reference};
 
 use crate::overseer::catalog::{Catalog, SpaceKind, TypeSlot};
-use crate::overseer::codec::PrefixLayout;
 
 // The attribute keys specta's derive writes, which it no longer names itself
 const SERDE_CONTAINER_RENAME_SERIALIZE: &str = "serde:container:rename_serialize";
@@ -294,23 +293,23 @@ struct SpaceTypeRoots {
 
 /// Generates `overseer_schema.ts` without its hash line. The same catalog and policy always give
 /// the same bytes, since spaces are sorted by id and named types by name. `targets` holds each
-/// space's alias target, by index into the catalog. Sealed spaces are listed without their types,
-/// and search and system keyspaces aren't spaces at all, so they're left out.
+/// space's alias target, by index into the catalog. Search spaces have no rows to show, so they're
+/// left out.
 pub(crate) fn generate(catalog: &Catalog, targets: &[Option<usize>]) -> Result<String> {
     // Every type is defined before anything is described, so each reference finds its name
     let mut types = Types::default();
-    let roots: Vec<Option<SpaceTypeRoots>> = catalog
+    let roots: Vec<SpaceTypeRoots> = catalog
         .spaces
         .iter()
         .map(|entry| {
             let mut define = |slot: TypeSlot| (slot.define)(&mut types);
             let space = &entry.space.types;
-            (!entry.policy.sealed).then(|| SpaceTypeRoots {
+            SpaceTypeRoots {
                 key: define(space.key),
                 value: space.value.map(&mut define),
                 holder: space.holder.map(&mut define),
                 reason: space.reason.map(&mut define),
-            })
+            }
         })
         .collect();
 
@@ -323,7 +322,7 @@ pub(crate) fn generate(catalog: &Catalog, targets: &[Option<usize>]) -> Result<S
         .into_iter()
         .map(|index| {
             let entry = &catalog.spaces[index];
-            let space = describe_space(&describer, catalog, index, roots[index].as_ref(), targets[index])
+            let space = describe_space(&describer, catalog, index, &roots[index], targets[index])
                 .with_context(|| format!("Overseer can't describe space '{}'", entry.id))?;
             Ok((entry.id.to_string(), space))
         })
@@ -342,16 +341,11 @@ fn describe_space(
     describer: &Describer<'_>,
     catalog: &Catalog,
     index: usize,
-    roots: Option<&SpaceTypeRoots>,
+    roots: &SpaceTypeRoots,
     target: Option<usize>,
 ) -> Result<Json> {
     let entry = &catalog.spaces[index];
     let mut fields = vec![("kind", Json::string(entry.space.kind.name()))];
-    let Some(roots) = roots else {
-        fields.push(("sealed", Json::Bool(true)));
-        return Ok(Json::Object(fields));
-    };
-
     fields.push(("key", describer.data_type(&roots.key)?));
     for (name, root) in [("value", &roots.value), ("holder", &roots.holder), ("reason", &roots.reason)] {
         if let Some(root) = root {
@@ -367,23 +361,9 @@ fn describe_space(
     if entry.space.kind.is_alias() {
         fields.push(("target", Json::optional(target.map(|target| catalog.spaces[target].id.to_string()))));
     }
-    fields.push(("prefix", prefix(entry.space.layout)));
-    fields.push(("sealed", Json::Bool(false)));
     fields.push(("readOnly", Json::optional(entry.read_only())));
+    fields.push(("derivedBy", Json::optional(entry.derived_by.as_deref())));
     Ok(Json::Object(fields))
-}
-
-fn prefix(layout: PrefixLayout) -> Json {
-    match layout {
-        PrefixLayout::None => Json::Null,
-        PrefixLayout::KeyValueVersion {
-            key,
-            value,
-        } => Json::Object(vec![("key", Json::Number(key.into())), ("value", Json::Number(value.into()))]),
-        PrefixLayout::KeyVersion {
-            key,
-        } => Json::Object(vec![("key", Json::Number(key.into()))]),
-    }
 }
 
 /// Every named type the spaces reach, sorted by schema name. Types specta only ever inlines have no

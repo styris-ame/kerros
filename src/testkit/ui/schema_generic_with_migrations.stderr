@@ -1,0 +1,5 @@
+error: a schema with migrations can't be generic, since its history is one fixed set of types
+  --> src/testkit/ui/schema_generic_with_migrations.rs:11:19
+   |
+11 | pub struct Spaces<G> {
+   |                   ^

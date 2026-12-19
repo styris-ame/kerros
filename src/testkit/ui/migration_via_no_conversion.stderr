@@ -1,0 +1,28 @@
+error[E0277]: the trait bound `u32: std::convert::From<u64>` is not satisfied
+ --> src/testkit/ui/migration_via_no_conversion.rs:7:41
+  |
+7 |     counts: Change<RkyvSpace<u32, u64>, RkyvSpace<u32, u32>>,
+  |                                         ^^^^^^^^^^^^^^^^^^^ the trait `std::convert::From<u64>` is not implemented for `u32`
+  |
+  = help: `u32` implements trait `std::convert::From<T>`:
+            std::convert::From<&rend::u32_be>
+            std::convert::From<&rend::u32_le>
+            std::convert::From<&rend::unaligned::u32_ube>
+            std::convert::From<&rend::unaligned::u32_ule>
+            std::convert::From<Ipv4Addr>
+            std::convert::From<bool>
+            std::convert::From<char>
+            std::convert::From<rend::u32_be>
+            std::convert::From<rend::u32_le>
+            std::convert::From<rend::unaligned::u32_ube>
+            std::convert::From<rend::unaligned::u32_ule>
+            std::convert::From<std::ascii::Char>
+            std::convert::From<u16>
+            std::convert::From<u8>
+note: required by a bound in `kerros::__private::via_from`
+ --> src/build.rs
+  |
+  | pub fn via_from<'a, Old, New>(old: &'a Frozen<Old>) -> Build<'a, New::Key, New::Owned>
+...
+  |     New::Owned: From<Old::Owned>,
+  |                 ^^^^^^^^^^^^^^^^ required by this bound in `via_from`

@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: migration `AddRememberMe`, field `contacts`: it leaves `contacts/contacts` as `RkyvSpace<u32, u64>`, but the schema declares it as `RkyvSpace<u32, u8>`
+  --> src/testkit/ui/history_type_in_schema.rs:16:24
+   |
+16 | #[schema(migrations = [AddRememberMe])]
+   |                        ^^^^^^^^^^^^^ evaluation of `_::_` failed here

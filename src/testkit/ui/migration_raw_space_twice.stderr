@@ -1,0 +1,5 @@
+error: `type` and `kind` both name `contacts/type`, but a migration names a space once
+ --> src/testkit/ui/migration_raw_space_twice.rs:9:5
+  |
+9 |     kind: Discard<RkyvSpace<u32, String>>,
+  |     ^^^^
