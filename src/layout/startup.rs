@@ -31,6 +31,8 @@ pub(crate) struct Listed {
     pub(crate) runners: &'static [MigrationRunner],
     /// Where the schema puts a full name, which is where a migration builds it
     pub(crate) placement: fn(&str) -> Option<Placement>,
+    /// The schema's `after`, the newest migration pruned from the front of the list
+    pub(crate) after: Option<u128>,
 }
 
 impl Listed {
@@ -41,6 +43,7 @@ impl Listed {
         states: &[],
         runners: &[],
         placement: |_| None,
+        after: None,
     };
 
     pub(crate) fn of<S: Schema>() -> Self {
@@ -49,12 +52,13 @@ impl Listed {
             states: S::STATES,
             runners: S::RUNNERS,
             placement: S::placement,
+            after: S::AFTER,
         }
     }
 
     /// Each listed migration's identity, in order
     fn identities(&self) -> Vec<u128> {
-        let mut predecessor = None;
+        let mut predecessor = self.after;
         self.migrations
             .iter()
             .map(|migration| {
@@ -65,9 +69,12 @@ impl Listed {
             .collect()
     }
 
-    /// The identity of the migration the first listed one comes after: its lock's `after`, or none when it's unlocked
-    /// or the first ever written
+    /// The identity of the migration the list starts after: the schema's `after`, or without one, the first listed
+    /// migration's lock's `after`. None when it starts with the first migration ever written, or a draft.
     fn start(&self) -> Option<u128> {
+        if self.after.is_some() {
+            return self.after;
+        }
         match self.migrations.first()?.lock {
             Lock::Locked {
                 after,
@@ -160,28 +167,40 @@ impl Layout {
     fn position(&self, listed: &Listed, identities: &[u128]) -> Result<usize> {
         let first = listed.migrations.first();
         let Some(last) = self.meta.last_migration() else {
-            return match (first, listed.start()) {
-                (Some(first), Some(_)) => bail!(
-                    "This store has run no migrations, but this build's list starts after migrations it no longer has: \
-                     its first, `{}`, comes after one that was pruned. The store is older than the oldest migration this \
-                     build has, so open it with an older release first.",
-                    first.name
-                ),
-                _ => Ok(0),
+            if listed.start().is_none() {
+                return Ok(0);
+            }
+            let pruned = match first {
+                Some(first) => format!("its first, `{}`, comes after one that was pruned", first.name),
+                None => "the schema's `after` names the newest one pruned".to_owned(),
             };
+            bail!(
+                "This store has run no migrations, but this build's list starts after migrations it no longer has: \
+                 {pruned}. The store is older than the oldest migration this build has, so open it with an older release \
+                 first."
+            );
         };
         if let Some(index) = identities.iter().position(|identity| *identity == last.identity) {
             return Ok(index + 1);
         }
-        let Some(first) = first else {
-            bail!(
-                "This build lists no migrations, but the store has run `{}`. Keep at least the newest one when pruning.",
-                last.name
-            );
-        };
         if listed.start() == Some(last.identity) {
             return Ok(0);
         }
+        let Some(first) = first else {
+            if listed.after.is_none() {
+                bail!(
+                    "This build lists no migrations, but the store has run {}. Prune with `migrateable prune`, which keeps \
+                     where the list starts in the schema's `after`, or keep at least the newest migration.",
+                    last.described()
+                );
+            }
+            bail!(
+                "This store's last migration is {}, which isn't the one this build's schema starts after, the newest one \
+                 it pruned. The store is older than that (open it with an older release first), or it ran migrations \
+                 this build doesn't have (a newer build or another branch).",
+                last.described()
+            );
+        };
         let unlocked = |migration: &&MigrationDecl| migration.lock == Lock::Unlocked;
         if let Some(at) = listed.migrations.iter().position(|migration| unlocked(&migration) && migration.name == last.name) {
             // An unlocked migration's identity covers every one before it, so an edit to an earlier draft changes it too
@@ -202,11 +221,11 @@ impl Layout {
             );
         }
         bail!(
-            "This store's last migration is `{}`, which isn't in this build's list, and isn't the one the list's first \
+            "This store's last migration is {}, which isn't in this build's list, and isn't the one the list's first \
              migration, `{}`, comes after. The store is older than the oldest migration this build has (open it with an \
              older release first), or it ran migrations this build doesn't have (a newer build, another branch, or an \
              unlocked migration edited since it ran).",
-            last.name,
+            last.described(),
             first.name
         )
     }
@@ -240,15 +259,17 @@ impl Layout {
         self.check_against(&expected, None, &squatted)
     }
 
-    /// Creates a fresh store, which starts at the end of `listed`: its last migration is the last listed one, with none
-    /// run. A store that exists is left as it is.
+    /// Creates a fresh store, which starts at the end of `listed`: its last migration is the last listed one, or with
+    /// none listed, the schema's `after`, with none run. A store that exists is left as it is.
     pub(crate) fn create(&mut self, listed: &Listed, startup: &Startup) -> Result<()> {
         if !startup.fresh {
             return Ok(());
         }
-        let last = listed.migrations.last().zip(startup.identities.last()).map(|(migration, identity)| LastMigration {
-            identity: *identity,
-            name: migration.name.to_owned(),
+        // With none listed, it starts after the newest one pruned, whose name it never had
+        let name = listed.migrations.last().map_or("", |migration| migration.name);
+        let last = startup.identities.last().copied().or(listed.after).map(|identity| LastMigration {
+            identity,
+            name: name.to_owned(),
             applied_at: jiff::Timestamp::now().as_millisecond(),
             count: 0,
         });
@@ -307,7 +328,7 @@ impl Layout {
         }
         let names = listed(history.migrations[pending.clone()].iter().map(|migration| migration.name));
         match self.meta.last_migration() {
-            Some(last) => info!("The store's last migration is `{}`, so it runs {}", last.name, names.unwrap_or_default()),
+            Some(last) => info!("The store's last migration is {}, so it runs {}", last.described(), names.unwrap_or_default()),
             None => info!("The store has run no migrations, so it runs {}", names.unwrap_or_default()),
         }
         let count = pending.len();

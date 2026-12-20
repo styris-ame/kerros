@@ -3,12 +3,20 @@ use quote::{format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{DeriveInput, Error, GenericParam, Path, Result, Token, WherePredicate, bracketed, parse_quote};
+use syn::{DeriveInput, Error, GenericParam, LitInt, Path, Result, Token, WherePredicate, bracketed, parse_quote};
 
 use crate::named_fields;
 
 pub(crate) fn derive(input: &DeriveInput, kerros: &TokenStream) -> Result<TokenStream> {
-    let migrations = migrations(input)?;
+    let History {
+        migrations,
+        at: list_at,
+        after,
+    } = history(input)?;
+    let after = match after {
+        Some(after) => quote!(::core::option::Option::Some(#after)),
+        None => quote!(::core::option::Option::None),
+    };
     let fields = named_fields(input, "Schema")?;
     if let (Some(param), [_, ..]) = (input.generics.params.first(), &migrations[..]) {
         let message = "a schema with migrations can't be generic, since its history is one fixed set of types";
@@ -55,6 +63,7 @@ pub(crate) fn derive(input: &DeriveInput, kerros: &TokenStream) -> Result<TokenS
                 const MIGRATIONS: &'static [#kerros::MigrationDecl] = #migrations;
                 const STATES: &'static [&'static [#kerros::GroupDecl]] = #states;
                 const RUNNERS: &'static [#kerros::__private::MigrationRunner] = #runners;
+                const AFTER: ::core::option::Option<u128> = #after;
 
                 fn stage(
                     initializer: &mut #kerros::__private::DatabaseInitializer,
@@ -99,7 +108,7 @@ pub(crate) fn derive(input: &DeriveInput, kerros: &TokenStream) -> Result<TokenS
             at,
             &quote!(MIGRATIONS[#index].path),
             &quote!(MIGRATIONS[#index].hash),
-            &quote!(#kerros::__private::predecessor(MIGRATIONS, #index)),
+            &quote!(#kerros::__private::predecessor(#after, MIGRATIONS, #index)),
         );
         quote_spanned! {at=>
             const _: () = match HISTORY.error {
@@ -110,12 +119,26 @@ pub(crate) fn derive(input: &DeriveInput, kerros: &TokenStream) -> Result<TokenS
         }
     });
     let indices = 0..count;
+    // What `migrateable prune` needs to prune the list: where it's written, and how far it can go
+    let names: Vec<String> = migrations
+        .iter()
+        .map(|path| path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>().join("::"))
+        .collect();
+    let name = ident.unraw().to_string();
+    let prune = migrateable_lock::report_pruned(
+        &migrateable,
+        list_at.expect("a list of migrations is written somewhere"),
+        &quote!(::core::concat!(::core::module_path!(), "::", #name)),
+        &quote!(#kerros::__private::prune_point(#after, MIGRATIONS)),
+        &names,
+    );
     Ok(quote! {
         const _: () = {
             const GROUPS: &[#kerros::GroupDecl] = &[#(#groups,)*];
             const MIGRATIONS: &[#kerros::MigrationDecl] = &[#(#declarations,)*];
             const CAPACITY: usize = #kerros::__private::capacity(GROUPS, MIGRATIONS);
-            const HISTORY: #kerros::__private::History<CAPACITY, #count> = #kerros::__private::replay(GROUPS, MIGRATIONS);
+            const HISTORY: #kerros::__private::History<CAPACITY, #count> =
+                #kerros::__private::replay(#after, GROUPS, MIGRATIONS);
             #(
                 const #spaces: [#kerros::SpaceDecl; HISTORY.space_count(#indices)] = HISTORY.spaces(#indices);
                 const #states: [#kerros::GroupDecl; HISTORY.group_count(#indices)] = HISTORY.groups(#indices, &#spaces);
@@ -123,28 +146,47 @@ pub(crate) fn derive(input: &DeriveInput, kerros: &TokenStream) -> Result<TokenS
 
             #schema
             #(#checks)*
+            #prune
         };
     })
 }
 
-/// `#[schema(migrations = [...])]`, the whole history in order. The replay refuses a migration listed twice, even by
-/// another path.
-fn migrations(input: &DeriveInput) -> Result<Vec<Path>> {
-    let mut migrations: Option<Vec<Path>> = None;
+/// What `#[schema(...)]` says about the history
+#[derive(Default)]
+struct History {
+    /// `migrations = [...]`, the whole history in order. The replay refuses a migration listed twice, even by another
+    /// path.
+    migrations: Vec<Path>,
+    /// Where `migrations` is written, which `migrateable prune` edits
+    at: Option<Span>,
+    /// `after = 0x…`, the identity of the newest migration pruned from the list, as `migrateable prune` writes it
+    after: Option<u128>,
+}
+
+fn history(input: &DeriveInput) -> Result<History> {
+    let mut history = History::default();
     for attr in input.attrs.iter().filter(|attr| attr.path().is_ident("schema")) {
         attr.parse_nested_meta(|meta| {
-            if !meta.path.is_ident("migrations") {
-                return Err(meta.error("expected `migrations`"));
+            if meta.path.is_ident("migrations") {
+                let value = meta.value()?;
+                let list;
+                bracketed!(list in value);
+                let listed = Punctuated::<Path, Token![,]>::parse_terminated(&list)?;
+                if history.at.replace(meta.path.span()).is_some() {
+                    return Err(meta.error("`migrations` is given twice"));
+                }
+                history.migrations = listed.into_iter().collect();
+                return Ok(());
             }
-            let value = meta.value()?;
-            let list;
-            bracketed!(list in value);
-            let listed = Punctuated::<Path, Token![,]>::parse_terminated(&list)?;
-            if migrations.replace(listed.into_iter().collect()).is_some() {
-                return Err(meta.error("`migrations` is given twice"));
+            if meta.path.is_ident("after") {
+                let after: LitInt = meta.value()?.parse()?;
+                if history.after.replace(after.base10_parse()?).is_some() {
+                    return Err(meta.error("`after` is given twice"));
+                }
+                return Ok(());
             }
-            Ok(())
+            Err(meta.error("expected `migrations` or `after`"))
         })?;
     }
-    Ok(migrations.unwrap_or_default())
+    Ok(history)
 }

@@ -370,7 +370,10 @@ pub fn edited(name: &str, before: &str) -> String {
 
 /// The refusal of a store that ran migrations, opened with a list of none
 pub fn unlisted(last: &str) -> String {
-    format!("This build lists no migrations, but the store has run `{last}`. Keep at least the newest one when pruning.")
+    format!(
+        "This build lists no migrations, but the store has run `{last}`. Prune with `migrateable prune`, which keeps \
+         where the list starts in the schema's `after`, or keep at least the newest migration."
+    )
 }
 
 /// The refusal of a store that ran no migrations, opened with a list whose first, `first`, comes after one pruned

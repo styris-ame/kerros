@@ -172,7 +172,7 @@ pub mod __private {
 
     pub use crate::build::{Discarded, Freeze, OldSpaces, Target, target, via_from, via_try_from};
     pub use crate::database::{DatabaseInitializer, SpaceGroup, StageSpace, placement};
-    pub use crate::history::{History, capacity, predecessor, replay};
+    pub use crate::history::{History, capacity, predecessor, prune_point, replay};
     pub use crate::layout::{MigrationRunner, runner};
     pub use crate::migration::{DeclarationHash, DerivedMigration, HasVariants, MigrationTargets, Wrapper};
     pub use crate::schema::StageGroup;

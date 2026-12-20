@@ -182,7 +182,7 @@ fn pruning_keeps_every_identity_that_is_left() {
 #[test]
 fn the_schema_reports_each_draft_after_the_one_listed_before_it() {
     let predecessors = |migrations: &[MigrationDecl]| -> Vec<Option<Option<u128>>> {
-        (0..migrations.len()).map(|index| kerros::__private::predecessor(migrations, index)).collect()
+        (0..migrations.len()).map(|index| kerros::__private::predecessor(None, migrations, index)).collect()
     };
     let drafts = identities(Drafts::MIGRATIONS);
     assert_eq!(

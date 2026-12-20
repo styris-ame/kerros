@@ -246,6 +246,7 @@ fn open_listing(
         states: &[],
         runners: Box::leak(migrations.iter().map(|(_, runner)| *runner).collect()),
         placement,
+        after: None,
     };
     Database::open_listed(store.config(), &listed, stage, || Ok(()))
 }

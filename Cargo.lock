@@ -1040,9 +1040,8 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "migrateable"
 version = "0.2.0"
-source = "git+https://github.com/styris-ame/migrateable-rs#af556ce9584b721d106da947ca0a708ea18a252c"
+source = "git+https://github.com/styris-ame/migrateable-rs#16b3377e7a2bf0ef7581a7476813b9fce6bf8784"
 dependencies = [
- "anyhow",
  "const_panic",
  "fjall",
  "migrateable_derive",
@@ -1051,7 +1050,7 @@ dependencies = [
 [[package]]
 name = "migrateable_derive"
 version = "0.2.0"
-source = "git+https://github.com/styris-ame/migrateable-rs#af556ce9584b721d106da947ca0a708ea18a252c"
+source = "git+https://github.com/styris-ame/migrateable-rs#16b3377e7a2bf0ef7581a7476813b9fce6bf8784"
 dependencies = [
  "migrateable_lock",
  "proc-macro-crate",
@@ -1063,7 +1062,7 @@ dependencies = [
 [[package]]
 name = "migrateable_lock"
 version = "0.2.0"
-source = "git+https://github.com/styris-ame/migrateable-rs#af556ce9584b721d106da947ca0a708ea18a252c"
+source = "git+https://github.com/styris-ame/migrateable-rs#16b3377e7a2bf0ef7581a7476813b9fce6bf8784"
 dependencies = [
  "proc-macro2",
  "quote",

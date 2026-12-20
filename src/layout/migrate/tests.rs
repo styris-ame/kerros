@@ -47,7 +47,7 @@ fn migrate<S: Schema, M: Migration>(dir: &Path) -> Result<()> {
     let (_database, mut layout) = layout(dir)?;
     layout.clean_up_migration()?;
     let index = S::MIGRATIONS.iter().position(|listed| listed.path == M::DECLARATION.path).expect("`S` lists `M`");
-    let identity = M::DECLARATION.identity(predecessor(S::MIGRATIONS, index).flatten());
+    let identity = M::DECLARATION.identity(predecessor(S::AFTER, S::MIGRATIONS, index).flatten());
     if layout.meta.last_migration().is_some_and(|last| last.identity == identity) {
         return Ok(());
     }

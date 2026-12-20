@@ -531,7 +531,8 @@ fn a_history_that_disagrees_with_the_list_is_refused_before_anything_is_written(
     // Every migration pruned, the newest included
     assert_eq!(
         store.refused::<Unlisted>()?,
-        "This build lists no migrations, but the store has run `CountTopics`. Keep at least the newest one when pruning."
+        "This build lists no migrations, but the store has run `CountTopics`. Prune with `migrateable prune`, which keeps \
+         where the list starts in the schema's `after`, or keep at least the newest migration."
     );
 
     // An unlocked migration edited after it ran

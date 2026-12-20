@@ -118,7 +118,7 @@ pub fn replay(groups: &[GroupDecl], migrations: &[MigrationDecl]) -> Result<Vec<
 }
 
 fn replay_sized<const M: usize>(groups: &[GroupDecl], migrations: &[MigrationDecl]) -> Result<Vec<Vec<GroupDecl>>, Refusal> {
-    let history = kerros::__private::replay::<CAPACITY, M>(groups, migrations);
+    let history = kerros::__private::replay::<CAPACITY, M>(None, groups, migrations);
     if let Some(error) = history.error {
         let refused = catch_unwind(AssertUnwindSafe(|| error.fail())).expect_err("a refusal fails");
         let message = match (refused.downcast_ref::<String>(), refused.downcast_ref::<&str>()) {

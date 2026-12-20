@@ -9,7 +9,8 @@ use crate::placement::Placement;
 
 /// Spaces of a database, as a `#[derive(Schema)]` struct of space groups each named by its field
 ///
-/// `#[schema(migrations = [...])]` lists every migration, oldest first, checked at compile time.
+/// `#[schema(migrations = [...])]` lists every migration, oldest first, checked at compile time. Once
+/// `migrateable prune` has pruned them, `#[schema(after = 0x…)]` holds where the list starts.
 ///
 /// # Examples
 ///
@@ -96,6 +97,10 @@ pub trait Schema: Sized {
     /// How an open runs each migration of [`MIGRATIONS`](Self::MIGRATIONS)
     #[doc(hidden)]
     const RUNNERS: &'static [MigrationRunner];
+    /// The identity of the newest migration pruned from the front of the list, from `#[schema(after = …)]`, which
+    /// `migrateable prune` writes. The list starts after it, so it stands in for the first listed migration's `after`,
+    /// and lets every migration be pruned.
+    const AFTER: Option<u128> = None;
 
     #[doc(hidden)]
     fn stage(initializer: &mut DatabaseInitializer) -> Result<Self>;

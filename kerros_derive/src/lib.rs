@@ -60,6 +60,8 @@ pub fn derive_space_group(input: TokenStream) -> TokenStream {
 /// Implements `Schema` on a struct of space groups, each field naming its group.
 ///
 /// `#[schema(migrations = [...])]` lists the store's migrations, oldest first, checked at compile time.
+/// `#[schema(after = 0x…)]`, which `migrateable prune` writes as it prunes them all, is the identity of the newest one
+/// pruned, which the list starts after.
 ///
 /// # Examples
 ///

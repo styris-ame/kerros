@@ -185,7 +185,7 @@ fn a_refused_history_fails_the_replay_with_the_compile_error() {
     let compile_error = include_str!("../../ui/history_type_after_migration.stderr");
     assert!(compile_error.contains(&format!("evaluation panicked: {message}\n")), "{message}\n{compile_error}");
 
-    let history = kerros::__private::replay::<16, 2>(&groups, &migrations);
+    let history = kerros::__private::replay::<16, 2>(None, &groups, &migrations);
     assert_eq!(history.error.unwrap().at, 1);
     // Found going back over `AddRememberMe`, so the state before `ContactNames` was already worked out
     assert_eq!([history.space_count(0), history.space_count(1)], [0, 1], "the replay stops where it's refused");

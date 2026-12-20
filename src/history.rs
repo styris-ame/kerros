@@ -70,18 +70,32 @@ pub const fn capacity(groups: &[GroupDecl], migrations: &[MigrationDecl]) -> usi
 }
 
 /// What the migration at `index` comes after, for `migrateable lock` to write into its lock: the identity of the one
-/// listed before it, or `Some(None)` when it's first. A locked migration has it in its lock already, so it's `None`.
-pub const fn predecessor(migrations: &[MigrationDecl], index: usize) -> Option<Option<u128>> {
+/// listed before it, or when it's first, the schema's `after`, `Some(None)` for the first migration ever written. A
+/// locked migration has it in its lock already, so it's `None`.
+pub const fn predecessor(after: Option<u128>, migrations: &[MigrationDecl], index: usize) -> Option<Option<u128>> {
     if matches!(migrations[index].lock, Lock::Locked { .. }) {
         return None;
     }
-    let mut identity = None;
+    let mut identity = after;
     let mut listed = 0;
     while listed < index {
         identity = Some(migrations[listed].identity(identity));
         listed += 1;
     }
     Some(identity)
+}
+
+/// How far `migrateable prune` can prune the list: past every locked migration, which come first, and the identity the
+/// list then starts after, which it writes into the schema's `after`. Drafts stay, since they can still change. Each
+/// draft's identity covers the one before it, so it's the same once the schema's `after` stands for those pruned.
+pub const fn prune_point(after: Option<u128>, migrations: &[MigrationDecl]) -> (Option<u128>, usize) {
+    let mut identity = after;
+    let mut index = 0;
+    while index < migrations.len() && matches!(migrations[index].lock, Lock::Locked { .. }) {
+        identity = Some(migrations[index].identity(identity));
+        index += 1;
+    }
+    (identity, index)
 }
 
 /// A space the replay has met, as the states refer to it: one of the schema's, or one as it was before a migration
@@ -171,9 +185,13 @@ impl<const C: usize, const M: usize> History<C, M> {
     }
 }
 
-/// Checks `migrations` are each listed once and their chain holds, then replays them from the last to the first,
-/// starting from the schema's `groups`
-pub const fn replay<const C: usize, const M: usize>(groups: &[GroupDecl], migrations: &[MigrationDecl]) -> History<C, M> {
+/// Checks `migrations` are each listed once and their chain holds from the schema's `after`, then replays them from the
+/// last to the first, starting from the schema's `groups`
+pub const fn replay<const C: usize, const M: usize>(
+    after: Option<u128>,
+    groups: &[GroupDecl],
+    migrations: &[MigrationDecl],
+) -> History<C, M> {
     assert!(migrations.len() == M, "a history is sized for its list of migrations");
     let mut history = History {
         entries: [NO_ENTRY; C],
@@ -185,7 +203,7 @@ pub const fn replay<const C: usize, const M: usize>(groups: &[GroupDecl], migrat
         history.error = Some(error);
         return history;
     }
-    if let Err(error) = check_chain(migrations) {
+    if let Err(error) = check_chain(after, migrations) {
         history.error = Some(error);
         return history;
     }
@@ -227,10 +245,29 @@ const fn check_listed_once(migrations: &[MigrationDecl]) -> Result<(), HistoryEr
     Ok(())
 }
 
-/// A locked migration has to come after the identity its lock recorded, which is the one listed before it, unless it's
-/// listed first, when the ones before it were pruned. Unlocked migrations come last.
-const fn check_chain(migrations: &[MigrationDecl]) -> Result<(), HistoryError> {
-    let mut predecessor = None;
+/// A locked migration has to come after the identity its lock recorded, which is the one listed before it. Listed
+/// first, it comes after the schema's `after`, the newest migration pruned, or with no `after` given, after whatever
+/// its lock says. Unlocked migrations come last.
+const fn check_chain(start: Option<u128>, migrations: &[MigrationDecl]) -> Result<(), HistoryError> {
+    if let (Some(start), Some(first)) = (start, migrations.first())
+        && let Lock::Locked {
+            after,
+            ..
+        } = first.lock
+        && !matches!(after, Some(after) if after == start)
+    {
+        return Err(HistoryError::new(
+            0,
+            &[
+                "`",
+                label(migrations, 0),
+                "` is listed first, but it wasn't locked after the migration the schema's `after` names, the newest one \
+                 pruned. ",
+                CHAIN_RULE,
+            ],
+        ));
+    }
+    let mut predecessor = start;
     let mut index = 0;
     while index < migrations.len() {
         let migration = &migrations[index];

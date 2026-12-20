@@ -132,12 +132,24 @@ impl SpaceEntry {
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub(crate) struct LastMigration {
     pub(crate) identity: u128,
-    /// The struct's name when it ran, only for messages
+    /// The struct's name when it ran, only for messages. Empty for a store created under a list pruned to nothing,
+    /// which starts at the schema's `after` without knowing its name.
     pub(crate) name: String,
     /// When it committed, in milliseconds since the Unix epoch
     pub(crate) applied_at: i64,
     /// How many migrations the store has run in all, for messages and backup names
     pub(crate) count: u64,
+}
+
+impl LastMigration {
+    /// How messages name it: by its name in backticks, or as a pruned migration when it has none
+    pub(crate) fn described(&self) -> String {
+        if self.name.is_empty() {
+            "a pruned migration".to_owned()
+        } else {
+            format!("`{}`", self.name)
+        }
+    }
 }
 
 /// A migration that reserved its targets and hasn't committed: the ids it builds them under, each with its tree. The

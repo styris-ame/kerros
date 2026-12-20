@@ -24,7 +24,13 @@ refuses them.
 ## Pruning
 
 Deleting the oldest migrations prunes them. The oldest one left remembers them through its `after`, and an open refuses
-a store that hasn't run them all. The newest always stays.
+a store that hasn't run them all.
+
+`migrateable prune` prunes every locked one, the newest included. It takes them out of the list and writes the newest
+one's identity into the schema as `#[schema(after = 0x…)]`, which then stands in for the first listed migration's
+`after`: an open refuses a store that hasn't run them all, a fresh store starts there, and the next migration locked
+comes after it. Drafts stay listed, and a store that ran one still finds it, since a draft's identity covers the one
+before it. Without `after`, a list pruned to nothing refuses every store that ran one.
 
 ## Derived spaces
 
@@ -1337,4 +1343,23 @@ This store's last migration is `WidenScores`, which isn't in this build's list, 
 migration, `DropVisits`, comes after. The store is older than the oldest migration this build has (open it with an
 older release first), or it ran migrations this build doesn't have (a newer build, another branch, or an unlocked
 migration edited since it ran).
+```
+
+Once they're locked, `migrateable prune` prunes all three, `DropVisits` included, and leaves the schema starting after
+it:
+
+```text
+#[derive(Schema)]
+#[schema(migrations = [], after = 0x…)]
+pub struct Spaces {
+    pub contacts: ContactSpaces,
+}
+```
+
+The next migration written is locked after `DropVisits`, and a store that hasn't run `DropVisits` is still refused:
+
+```text
+This store's last migration is `RenameScores`, which isn't the one this build's schema starts after, the newest one it
+pruned. The store is older than that (open it with an older release first), or it ran migrations this build doesn't
+have (a newer build or another branch).
 ```
